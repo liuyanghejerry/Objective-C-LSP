@@ -22,7 +22,7 @@ const VSIX_PATH = path.resolve(
 );
 const WORKSPACE = path.resolve(
   __dirname,
-  "../../fixtures/workspace"
+  "../../../test/fixtures/workspace"
 );
 const TEST_GLOB = path.resolve(__dirname, "*.test.js");
 

@@ -15,6 +15,8 @@ pub mod goto_def;
 pub mod hover;
 pub mod index;
 pub mod references;
+#[cfg(target_os = "macos")]
+mod runtime;
 pub mod implementation;
 pub mod protocol_stubs;
 pub mod rename;
@@ -23,3 +25,6 @@ pub mod call_hierarchy;
 pub mod type_hierarchy;
 
 pub use index::ClangIndex;
+
+#[cfg(target_os = "macos")]
+pub use runtime::loaded_libclang;
