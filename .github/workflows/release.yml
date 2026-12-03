@@ -3,6 +3,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published GitHub Release tag to sync to the extension registries
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -13,6 +19,7 @@ env:
 jobs:
   # ── Step 0: Run tests before building anything ──────────────────────────────
   test:
+    if: github.event_name == 'push'
     strategy:
       matrix:
         os: [macos-latest, ubuntu-latest]
@@ -263,7 +270,10 @@ jobs:
 
       - name: Package Open-VSX artifact
         working-directory: ${{ env.EXTENSION_DIR }}
-        run: npx vsce package --target ${{ matrix.vsce-target }} --no-dependencies -o objc-lsp-${VERSION}-ovsx-${{ matrix.vsce-target }}.vsix
+        run: >-
+          npx vsce package --target ${{ matrix.vsce-target }} --no-dependencies
+          ${{ (contains(github.ref, '-alpha') || contains(github.ref, '-beta')) && '--pre-release' || '' }}
+          -o "objc-lsp-${VERSION}-ovsx-${{ matrix.vsce-target }}.vsix"
 
       - name: Upload Open-VSX artifact
         uses: actions/upload-artifact@v4
@@ -392,29 +402,72 @@ jobs:
           draft: false
           prerelease: ${{ contains(github.ref, '-alpha') || contains(github.ref, '-beta') }}
 
-      # ── Uncomment to publish to VS Code Marketplace ──
-      # - uses: actions/setup-node@v4
-      #   with:
-      #     node-version: 20
-      #
-      # - name: Install vsce
-      #   run: npm install -g @vscode/vsce
-      #
-      # - name: Publish to Marketplace
-      #   run: vsce publish --packagePath vsix-artifacts/*.vsix
-      #   env:
-      #     VSCE_PAT: ${{ secrets.VSCE_PAT }}
+  publish-extensions:
+    name: Publish to ${{ matrix.registry }}
+    needs: publish
+    if: >-
+      ${{ !cancelled() && (needs.publish.result == 'success' ||
+          (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
+          github.ref_name == github.event.repository.default_branch)) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - registry: Open VSX
+            environment: open-vsx
+            url: https://open-vsx.org/extension/liuyanghejerry/objc-lsp
+          - registry: VS Code Marketplace
+            environment: vscode-marketplace
+            url: https://marketplace.visualstudio.com/items?itemName=liuyanghejerry.objc-lsp
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ matrix.environment }}
+      url: ${{ matrix.url }}
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: ${{ matrix.environment }}-${{ inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - name: Download VSIX packages from the GitHub Release
+        id: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          REGISTRY: ${{ matrix.environment }}
+        run: |
+          tag=$(gh release view --json tagName,isDraft --jq 'select(.isDraft == false) | .tagName' -- "$RELEASE_TAG")
+          if [[ "$tag" != v* ]]; then
+            echo "::error::Expected a published GitHub Release with a v-prefixed tag"
+            exit 1
+          fi
+          if [[ "$REGISTRY" == open-vsx ]]; then
+            pattern="objc-lsp-${tag#v}-ovsx-*.vsix"
+          elif [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            pattern="objc-lsp-*-${tag#v}.vsix"
+          else
+            echo "Skipping VS Code Marketplace for $tag because it requires a major.minor.patch version." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh release download "$tag" --pattern "$pattern" --dir packages
+          echo 'downloaded=true' >> "$GITHUB_OUTPUT"
 
-      # ── Uncomment to publish to Open VSX Registry ──
-      # - uses: actions/setup-node@v4
-      #   with:
-      #     node-version: 20
-      #
-      # - name: Install ovsx
-      #   run: npm install -g ovsx
-      #
-      # - name: Publish to Open VSX
-      #   run: |
-      #     for vsix in ovsx-artifacts/*-ovsx-*.vsix; do
-      #       ovsx publish "$vsix" -p ${{ secrets.OVSX_PAT }}
-      #     done
+      - uses: actions/setup-node@v6
+        if: steps.packages.outputs.downloaded == 'true'
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Publish to Open VSX with OIDC
+        if: matrix.environment == 'open-vsx'
+        run: >-
+          npm exec --yes --ignore-scripts --package=ovsx@1.4.0 --
+          ovsx publish --trusted-publishing --skip-duplicate --packagePath packages/*.vsix
+
+      - name: Publish to VS Code Marketplace with OIDC
+        if: matrix.environment == 'vscode-marketplace' && steps.packages.outputs.downloaded == 'true'
+        run: >-
+          npm exec --yes --ignore-scripts --package=@vscode/vsce@4.1.1 --
+          vsce publish --oidc --skip-duplicate --packagePath packages/*.vsix
