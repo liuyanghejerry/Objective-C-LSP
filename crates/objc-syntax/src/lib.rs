@@ -10,6 +10,7 @@ pub mod header_detect;
 pub mod parser;
 pub mod symbols;
 pub mod tokens;
+pub mod text;
 pub mod inlay_hints;
 pub mod folding;
 

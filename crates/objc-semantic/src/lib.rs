@@ -14,6 +14,7 @@ pub mod diagnostics;
 pub mod goto_def;
 pub mod hover;
 pub mod index;
+pub mod source;
 pub mod references;
 #[cfg(target_os = "macos")]
 mod runtime;

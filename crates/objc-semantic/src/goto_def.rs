@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use clang_sys::*;
-use lsp_types::{GotoDefinitionResponse, Location, Position, Range, Uri};
+use lsp_types::{GotoDefinitionResponse, Location, Position, Range};
 use tracing::info;
 
 use crate::crash_guard::with_crash_guard;
@@ -30,7 +30,7 @@ impl ClangIndex {
         let tu = {
             let units = self.units.lock().unwrap();
             match units.get(path) {
-                Some(tu) => *tu,
+                Some(tu) => tu.raw,
                 None => return Ok(None),
             }
         };
@@ -44,6 +44,7 @@ impl ClangIndex {
                 return Ok(None);
             }
 
+            let pos = crate::source::clang_position(tu, file, pos);
             let location = unsafe { clang_getLocation(tu, file, pos.line + 1, pos.character + 1) };
 
             let cursor = unsafe { clang_getCursor(tu, location) };
@@ -68,9 +69,8 @@ impl ClangIndex {
                     let cx_name = unsafe { clang_getFileName(included_file) };
                     let filename = cx_string_owned(cx_name);
                     if !filename.is_empty() {
-                        let uri: Uri = format!("file://{filename}")
-                            .parse()
-                            .map_err(|e| anyhow::anyhow!("invalid URI for {filename}: {e}"))?;
+                        let uri = crate::source::file_uri(Path::new(&filename))
+                            .ok_or_else(|| anyhow::anyhow!("invalid URI for {filename}"))?;
                         let range = Range {
                             start: lsp_types::Position { line: 0, character: 0 },
                             end:   lsp_types::Position { line: 0, character: 0 },
@@ -124,7 +124,7 @@ impl ClangIndex {
         let tu = {
             let units = self.units.lock().unwrap();
             match units.get(path) {
-                Some(tu) => *tu,
+                Some(tu) => tu.raw,
                 None => return Ok(None),
             }
         };
@@ -135,6 +135,7 @@ impl ClangIndex {
             if file.is_null() {
                 return Ok(None);
             }
+            let pos = crate::source::clang_position(tu, file, pos);
             let location = unsafe { clang_getLocation(tu, file, pos.line + 1, pos.character + 1) };
 
             let cursor = unsafe { clang_getCursor(tu, location) };
@@ -159,77 +160,13 @@ impl ClangIndex {
 /// the extent range-start.  For SDK declarations resolved via module caches the spelling
 /// location resolves to the physical `.h` file; the extent start may point at a PCM binary.
 fn cursor_to_location(cursor: CXCursor) -> Result<Option<Location>> {
-    // Prefer the cursor's own spelling location: for SDK symbols loaded via
-    // -include (plain #import chain) this always resolves to the physical .h file.
-    let loc = unsafe { clang_getCursorLocation(cursor) };
-
-    let mut file: CXFile = std::ptr::null_mut();
-    let mut line: u32 = 0;
-    let mut col: u32 = 0;
     unsafe {
-        clang_getSpellingLocation(loc, &mut file, &mut line, &mut col, std::ptr::null_mut());
+        Ok(crate::source::location(
+            clang_Cursor_getTranslationUnit(cursor),
+            clang_getCursorLocation(cursor),
+            clang_getRangeEnd(clang_getCursorExtent(cursor)),
+        ))
     }
-
-    // Fallback: if spelling location yields no file (e.g. a residual PCM reference),
-    // try the expansion location which more reliably resolves to the physical header.
-    if file.is_null() || line == 0 {
-        unsafe {
-            clang_getExpansionLocation(loc, &mut file, &mut line, &mut col, std::ptr::null_mut());
-        }
-    }
-
-    if file.is_null() || line == 0 {
-        return Ok(None);
-    }
-
-    // Get the file path from the CXFile.
-    let cx_filename = unsafe { clang_getFileName(file) };
-    let filename = cx_string_owned(cx_filename);
-
-    if filename.is_empty() {
-        return Ok(None);
-    }
-
-    // Build a file:// URI.
-    let uri: Uri = format!("file://{filename}")
-        .parse()
-        .map_err(|e| anyhow::anyhow!("invalid URI for {filename}: {e}"))?;
-
-    // Derive the selection-range end from the cursor extent, but only when the
-    // extent end lives in the same file (not a macro expansion or PCM offset).
-    let extent = unsafe { clang_getCursorExtent(cursor) };
-    let end_loc = unsafe { clang_getRangeEnd(extent) };
-    let mut end_line = line;
-    let mut end_col = col;
-    let mut end_file: CXFile = std::ptr::null_mut();
-    unsafe {
-        clang_getSpellingLocation(
-            end_loc,
-            &mut end_file,
-            &mut end_line,
-            &mut end_col,
-            std::ptr::null_mut(),
-        );
-    }
-
-    if end_file != file {
-        // Extent is in a different file (PCM, macro expansion) — use zero-width range.
-        end_line = line;
-        end_col = col;
-    }
-
-    let range = Range {
-        start: lsp_types::Position {
-            line: line.saturating_sub(1),
-            character: col.saturating_sub(1),
-        },
-        end: lsp_types::Position {
-            line: end_line.saturating_sub(1),
-            character: end_col.saturating_sub(1),
-        },
-    };
-
-    Ok(Some(Location { uri, range }))
 }
 
 fn path_to_cstr(path: &Path) -> std::ffi::CString {

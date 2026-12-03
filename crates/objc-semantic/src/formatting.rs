@@ -31,13 +31,8 @@ pub fn format_document(path: &Path, source: &str) -> Result<Vec<TextEdit>> {
     }
 
     // Compute the full-document range of the original text.
-    let lines: Vec<&str> = source.lines().collect();
-    let last_line = if lines.is_empty() {
-        0
-    } else {
-        (lines.len() - 1) as u32
-    };
-    let last_char = lines.last().map(|l| l.len() as u32).unwrap_or(0);
+    let last_line = source.bytes().filter(|&b| b == b'\n').count() as u32;
+    let last_char = objc_syntax::text::utf16_len(source.rsplit('\n').next().unwrap_or_default());
 
     Ok(vec![TextEdit {
         range: Range {

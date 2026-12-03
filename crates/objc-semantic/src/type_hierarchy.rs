@@ -13,7 +13,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use clang_sys::*;
-use lsp_types::{Position, Range, SymbolKind, TypeHierarchyItem, Uri};
+use lsp_types::{Position, Range, SymbolKind, TypeHierarchyItem};
 
 use crate::crash_guard::with_crash_guard;
 use crate::index::ClangIndex;
@@ -31,7 +31,7 @@ impl ClangIndex {
         let tu = {
             let units = self.units.lock().unwrap();
             match units.get(path) {
-                Some(tu) => *tu,
+                Some(tu) => tu.raw,
                 None => return Ok(None),
             }
         };
@@ -42,6 +42,7 @@ impl ClangIndex {
             if file.is_null() {
                 return Ok(None);
             }
+            let pos = crate::source::clang_position(tu, file, pos);
             let location = unsafe { clang_getLocation(tu, file, pos.line + 1, pos.character + 1) };
             let cursor = unsafe { clang_getCursor(tu, location) };
             if unsafe { clang_Cursor_isNull(cursor) } != 0 {
@@ -73,7 +74,7 @@ impl ClangIndex {
         &self,
         item: &TypeHierarchyItem,
     ) -> Result<Vec<TypeHierarchyItem>> {
-        let item_path = uri_to_path(&item.uri);
+        let item_path = crate::source::file_path(&item.uri);
         let item_path = match item_path {
             Some(p) => p,
             None => return Ok(vec![]),
@@ -82,7 +83,7 @@ impl ClangIndex {
         let tu = {
             let units = self.units.lock().unwrap();
             match units.get(&item_path) {
-                Some(tu) => *tu,
+                Some(tu) => tu.raw,
                 None => return Ok(vec![]),
             }
         };
@@ -94,7 +95,7 @@ impl ClangIndex {
                 return Ok(vec![]);
             }
 
-            let start = item.selection_range.start;
+            let start = crate::source::clang_position(tu, file, item.selection_range.start);
             let loc = unsafe { clang_getLocation(tu, file, start.line + 1, start.character + 1) };
             let cursor = unsafe { clang_getCursor(tu, loc) };
             if unsafe { clang_Cursor_isNull(cursor) } != 0 {
@@ -139,7 +140,8 @@ impl ClangIndex {
         let units = self.units.lock().unwrap();
         let mut results: Vec<TypeHierarchyItem> = Vec::new();
 
-        for (_path, &tu) in units.iter() {
+        for unit in units.values() {
+            let tu = unit.raw;
             let root = unsafe { clang_getTranslationUnitCursor(tu) };
             let mut ctx = SubtypeCtx {
                 target_name: target_name.clone(),
@@ -315,37 +317,9 @@ fn cursor_spelling(cursor: CXCursor) -> String {
 }
 
 fn cursor_range(cursor: CXCursor) -> Range {
-    let extent = unsafe { clang_getCursorExtent(cursor) };
-    let start = unsafe { clang_getRangeStart(extent) };
-    let end = unsafe { clang_getRangeEnd(extent) };
-
-    let (mut start_line, mut start_col, mut end_line, mut end_col) = (0u32, 0u32, 0u32, 0u32);
     unsafe {
-        clang_getSpellingLocation(
-            start,
-            std::ptr::null_mut(),
-            &mut start_line,
-            &mut start_col,
-            std::ptr::null_mut(),
-        );
-        clang_getSpellingLocation(
-            end,
-            std::ptr::null_mut(),
-            &mut end_line,
-            &mut end_col,
-            std::ptr::null_mut(),
-        );
-    }
-
-    Range {
-        start: Position {
-            line: start_line.saturating_sub(1),
-            character: start_col.saturating_sub(1),
-        },
-        end: Position {
-            line: end_line.saturating_sub(1),
-            character: end_col.saturating_sub(1),
-        },
+        crate::source::range_location(clang_Cursor_getTranslationUnit(cursor), clang_getCursorExtent(cursor))
+            .map(|location| location.range).unwrap_or_default()
     }
 }
 
@@ -364,42 +338,14 @@ fn cursor_to_type_item(cursor: CXCursor) -> Option<TypeHierarchyItem> {
         _ => SymbolKind::CLASS,
     };
 
-    let location = unsafe { clang_getCursorLocation(cursor) };
-    let mut file: CXFile = std::ptr::null_mut();
-    let mut line = 0u32;
-    let mut col = 0u32;
-    unsafe {
-        clang_getSpellingLocation(
-            location,
-            &mut file,
-            &mut line,
-            &mut col,
-            std::ptr::null_mut(),
-        );
-    }
-
-    if file.is_null() {
-        return None;
-    }
-
-    let file_name_cx = unsafe { clang_getFileName(file) };
-    let file_path = unsafe { CStr::from_ptr(clang_getCString(file_name_cx)) }
-        .to_string_lossy()
-        .into_owned();
-    unsafe { clang_disposeString(file_name_cx) };
-
-    let uri: Uri = format!("file://{file_path}").parse().ok()?;
+    let tu = unsafe { clang_Cursor_getTranslationUnit(cursor) };
+    let at = unsafe { clang_getCursorLocation(cursor) };
+    let name_range = unsafe { clang_Cursor_getSpellingNameRange(cursor, 0, 0) };
+    let name_location = crate::source::range_location(tu, name_range)
+        .or_else(|| crate::source::location(tu, at, at))?;
+    let uri = name_location.uri;
     let range = cursor_range(cursor);
-    let sel_range = Range {
-        start: Position {
-            line: line.saturating_sub(1),
-            character: col.saturating_sub(1),
-        },
-        end: Position {
-            line: line.saturating_sub(1),
-            character: col.saturating_sub(1) + name.len() as u32,
-        },
-    };
+    let sel_range = name_location.range;
 
     Some(TypeHierarchyItem {
         name,
@@ -417,11 +363,7 @@ fn path_to_cstr(path: &Path) -> std::ffi::CString {
     std::ffi::CString::new(path.to_string_lossy().as_ref()).unwrap_or_default()
 }
 
-fn uri_to_path(uri: &Uri) -> Option<std::path::PathBuf> {
-    let s = uri.as_str();
-    let p = s.strip_prefix("file://")?;
-    Some(std::path::PathBuf::from(p))
-}
+
 
 // ---------------------------------------------------------------------------
 // Tests

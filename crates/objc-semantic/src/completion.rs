@@ -20,65 +20,60 @@ impl ClangIndex {
         pos: Position,
         unsaved_content: Option<&str>,
     ) -> Result<Vec<CompletionItem>> {
-        let path_cstr =
-            CString::new(path.to_string_lossy().as_ref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let buffers: Vec<_> = unsaved_content
+            .into_iter()
+            .map(|text| (path, text))
+            .collect();
+        self.complete_with_buffers(path, pos, &buffers)
+    }
 
-        // Build unsaved files array.
-        let unsaved_content_owned: Option<String> = unsaved_content.map(|s| s.to_owned());
-
-        // Extract TU without holding the lock during clang calls.
-        let tu = {
-            let units = self.units.lock().unwrap();
-            match units.get(path) {
-                Some(&tu) => tu,
-                None => return Ok(Vec::new()),
-            }
+    pub fn complete_with_buffers(
+        &self,
+        path: &Path,
+        pos: Position,
+        buffers: &[(&Path, &str)],
+    ) -> Result<Vec<CompletionItem>> {
+        let path_cstr = CString::new(path.to_string_lossy().as_bytes())?;
+        let units = self.units.lock().unwrap();
+        let Some(unit) = units.get(path) else {
+            return Ok(Vec::new());
         };
-
-        with_crash_guard(move || {
-            // Clang lines/columns are 1-based.
-            let unsaved_buf;
-            let (unsaved_ptr, unsaved_len) = if let Some(ref content) = unsaved_content_owned {
-                unsaved_buf = CXUnsavedFile {
-                    Filename: path_cstr.as_ptr(),
-                    Contents: content.as_ptr() as *const std::ffi::c_char,
-                    Length: content.len() as u64,
+        let tu = unit.raw;
+        crate::index::with_unsaved(buffers, |unsaved_ptr, unsaved_len| {
+            with_crash_guard(|| {
+                let file = unsafe { clang_getFile(tu, path_cstr.as_ptr()) };
+                let pos = crate::source::clang_position(tu, file, pos);
+                let results = unsafe {
+                    clang_codeCompleteAt(
+                        tu,
+                        path_cstr.as_ptr(),
+                        pos.line + 1,
+                        pos.character + 1,
+                        unsaved_ptr,
+                        unsaved_len,
+                        CXCodeComplete_IncludeCodePatterns | CXCodeComplete_IncludeBriefComments,
+                    )
                 };
-                (&unsaved_buf as *const _ as *mut _, 1u32)
-            } else {
-                (std::ptr::null_mut(), 0u32)
-            };
 
-            let results = unsafe {
-                clang_codeCompleteAt(
-                    tu,
-                    path_cstr.as_ptr(),
-                    pos.line + 1,
-                    pos.character + 1,
-                    unsaved_ptr,
-                    unsaved_len,
-                    CXCodeComplete_IncludeCodePatterns | CXCodeComplete_IncludeBriefComments,
-                )
-            };
-
-            if results.is_null() {
-                return Ok(Vec::new());
-            }
-
-            let num = unsafe { (*results).NumResults };
-            let mut items = Vec::with_capacity(num as usize);
-
-            for i in 0..num {
-                let result = unsafe { &(*(*results).Results.add(i as usize)) };
-                if let Some(item) = cx_completion_to_lsp(result) {
-                    items.push(item);
+                if results.is_null() {
+                    return Ok(Vec::new());
                 }
-            }
 
-            unsafe { clang_disposeCodeCompleteResults(results) };
-            Ok(items)
+                let num = unsafe { (*results).NumResults };
+                let mut items = Vec::with_capacity(num as usize);
+
+                for i in 0..num {
+                    let result = unsafe { &(*(*results).Results.add(i as usize)) };
+                    if let Some(item) = cx_completion_to_lsp(result) {
+                        items.push(item);
+                    }
+                }
+
+                unsafe { clang_disposeCodeCompleteResults(results) };
+                Ok(items)
+            })
         })
-}
+    }
 }
 
 fn cx_completion_to_lsp(result: &CXCompletionResult) -> Option<CompletionItem> {

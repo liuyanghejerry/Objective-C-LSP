@@ -18,7 +18,7 @@ impl ClangIndex {
         let tu = {
             let units = self.units.lock().unwrap();
             match units.get(path) {
-                Some(tu) => *tu,
+                Some(tu) => tu.raw,
                 None => return Ok(None),
             }
         };
@@ -31,6 +31,7 @@ impl ClangIndex {
                 // TU doesn't know this file (path mismatch) — nothing to hover.
                 return Ok(None);
             }
+            let pos = crate::source::clang_position(tu, file, pos);
             let location = unsafe { clang_getLocation(tu, file, pos.line + 1, pos.character + 1) };
 
             // Resolve to the canonical declaration cursor so we get full type

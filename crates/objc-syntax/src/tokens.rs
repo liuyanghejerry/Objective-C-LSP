@@ -125,8 +125,8 @@ impl TokenCollector {
         if start.row == end.row {
             self.tokens.push(RawToken {
                 line: start.row as u32,
-                start_char: start.column as u32,
-                length: text.len() as u32,
+                start_char: crate::text::node_position(src, start, node.start_byte()).character,
+                length: crate::text::utf16_len(text),
                 token_type: tt,
                 modifier_bits: modifier_bits(mods),
             });
@@ -134,11 +134,11 @@ impl TokenCollector {
             // Split across lines: emit line by line.
             for (i, line_text) in text.lines().enumerate() {
                 let row = (start.row + i) as u32;
-                let col = if i == 0 { start.column as u32 } else { 0 };
+                let col = if i == 0 { crate::text::node_position(src, start, node.start_byte()).character } else { 0 };
                 self.tokens.push(RawToken {
                     line: row,
                     start_char: col,
-                    length: line_text.len() as u32,
+                    length: crate::text::utf16_len(line_text),
                     token_type: tt,
                     modifier_bits: modifier_bits(mods),
                 });

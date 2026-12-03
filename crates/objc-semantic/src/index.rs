@@ -1,108 +1,172 @@
-//! libclang index management.
-//!
-//! Owns the `CXIndex` and manages per-file translation units.
-
-use std::collections::HashMap;
+//! libclang index and translation units for a single LSP session.
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clang_sys::*;
 
 use crate::crash_guard::with_crash_guard;
+use crate::source::cx_string;
 
-/// RAII wrapper for a `CXIndex`.
-pub struct ClangIndex {
-    pub(crate) cx: CXIndex,
-    /// Cache of parsed translation units keyed by file path.
-    pub(crate) units: Arc<Mutex<HashMap<PathBuf, CXTranslationUnit>>>,
+pub(crate) struct TranslationUnit {
+    pub raw: CXTranslationUnit,
+    args: Vec<String>,
+    includes: HashSet<PathBuf>,
 }
 
-// Safety: `CXIndex` is a pointer-sized handle; libclang itself is
-// thread-safe for read-only operations on translation units.
+pub struct ClangIndex {
+    pub(crate) cx: CXIndex,
+    pub(crate) units: Mutex<HashMap<PathBuf, TranslationUnit>>,
+}
+
+// Ownership can move between threads. Queries and reparses must not run concurrently.
 unsafe impl Send for ClangIndex {}
-unsafe impl Sync for ClangIndex {}
+
+pub(crate) fn with_unsaved<T>(
+    buffers: &[(&Path, &str)],
+    f: impl FnOnce(*mut CXUnsavedFile, u32) -> Result<T>,
+) -> Result<T> {
+    let names: Vec<_> = buffers
+        .iter()
+        .map(|(p, _)| CString::new(p.to_string_lossy().as_bytes()))
+        .collect::<Result<_, _>>()?;
+    let mut files: Vec<_> = names
+        .iter()
+        .zip(buffers)
+        .map(|(name, (_, text))| CXUnsavedFile {
+            Filename: name.as_ptr(),
+            Contents: text.as_ptr().cast(),
+            Length: text.len() as _,
+        })
+        .collect();
+    f(files.as_mut_ptr(), files.len() as u32)
+}
+
+extern "C" fn record_include(
+    file: CXFile,
+    _: *mut CXSourceLocation,
+    depth: u32,
+    data: CXClientData,
+) {
+    if depth != 0 {
+        let path = cx_string(unsafe { clang_getFileName(file) });
+        let includes = unsafe { &mut *data.cast::<HashSet<PathBuf>>() };
+        includes.insert(PathBuf::from(path));
+    }
+}
 
 impl ClangIndex {
-    /// Create a new `CXIndex`.
-    ///
-    /// `exclude_declarations_from_pch = 1` skips PCH decls (faster),
-    /// `display_diagnostics = 0` silences the console.
     pub fn new() -> Result<Self> {
         #[cfg(target_os = "macos")]
         crate::runtime::attach()?;
         let cx = unsafe { clang_createIndex(1, 0) };
         if cx.is_null() {
-            bail!("clang_createIndex returned null — is libclang installed?");
+            bail!("clang_createIndex returned null");
         }
         Ok(Self {
             cx,
-            units: Arc::new(Mutex::new(HashMap::new())),
+            units: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Parse (or re-parse) a file and return its translation unit.
-    ///
-    /// `extra_args` should include any flags from `compile_commands.json`
-    /// or the Xcode project (e.g. `-isysroot`, `-I`, `-D`).
-    pub fn parse_file(&self, path: &Path, extra_args: &[String]) -> Result<()> {
-        use std::ffi::CString;
-
-        let path_str = path.to_string_lossy();
-        let c_path =
-            CString::new(path_str.as_ref()).map_err(|e| anyhow::anyhow!("bad path: {e}"))?;
-
-        // Build argv: [<extra_args>...]
-        let argv_cstrings: Vec<CString> = extra_args
+    pub fn dependents(&self, path: &Path) -> Vec<PathBuf> {
+        self.units
+            .lock()
+            .unwrap()
             .iter()
-            .filter_map(|a| CString::new(a.as_str()).ok())
-            .collect();
-
-        let argv_ptrs: Vec<*const std::ffi::c_char> = argv_cstrings.iter().map(|s| s.as_ptr()).collect();
-
-        let flags = CXTranslationUnit_DetailedPreprocessingRecord;
-
-        // Clang indexes are not Send but we hold &self across the guard —
-        // the guard runs on the same thread, so this is safe.
-        let cx = self.cx;
-        let c_path_ptr = c_path.as_ptr();
-        let argv_ptr = argv_ptrs.as_ptr();
-        let argc = argv_ptrs.len() as i32;
-
-        let tu = with_crash_guard(|| {
-            let tu = unsafe {
-                clang_parseTranslationUnit(
-                    cx,
-                    c_path_ptr,
-                    argv_ptr,
-                    argc,
-                    std::ptr::null_mut(),
-                    0,
-                    flags,
-                )
-            };
-            Ok(tu)
-        })?;
-
-        if tu.is_null() {
-            bail!("clang_parseTranslationUnit failed for {:?}", path);
-        }
-
-        // Dispose the old TU if we are re-parsing the same file (e.g. on didChange).
-        // HashMap::insert returns the old value which is a raw CXTranslationUnit pointer;
-        // dropping it without calling clang_disposeTranslationUnit would leak memory.
-        if let Some(old_tu) = self.units.lock().unwrap().insert(path.to_path_buf(), tu) {
-            unsafe { clang_disposeTranslationUnit(old_tu) };
-        }
-        Ok(())
+            .filter(|(_, unit)| unit.includes.contains(path))
+            .map(|(file, _)| file.clone())
+            .collect()
     }
 
-    /// Dispose a cached translation unit (e.g. when a file is closed).
+    pub fn parse_file(&self, path: &Path, args: &[String]) -> Result<()> {
+        self.update_file(path, args, &[])
+    }
+
+    pub fn update_file(
+        &self,
+        path: &Path,
+        args: &[String],
+        buffers: &[(&Path, &str)],
+    ) -> Result<()> {
+        let mut units = self.units.lock().unwrap();
+        with_unsaved(buffers, |files, count| {
+            with_crash_guard(|| {
+                if let Some(unit) = units.get_mut(path) {
+                    if unit.args == args
+                        && unsafe {
+                            clang_reparseTranslationUnit(
+                                unit.raw,
+                                count,
+                                files,
+                                clang_defaultReparseOptions(unit.raw),
+                            )
+                        } == 0
+                    {
+                        unit.includes.clear();
+                        unsafe {
+                            clang_getInclusions(
+                                unit.raw,
+                                record_include,
+                                (&mut unit.includes as *mut HashSet<PathBuf>).cast(),
+                            )
+                        };
+                        return Ok(());
+                    }
+                    // Failed reparses invalidate the TU. Never serve a previous snapshot.
+                    let old = units.remove(path).unwrap();
+                    unsafe { clang_disposeTranslationUnit(old.raw) };
+                }
+                let name = CString::new(path.to_string_lossy().as_bytes())?;
+                let argv: Vec<_> = args
+                    .iter()
+                    .map(|a| CString::new(a.as_bytes()))
+                    .collect::<Result<_, _>>()?;
+                let ptrs: Vec<_> = argv.iter().map(|arg| arg.as_ptr()).collect();
+                let raw = unsafe {
+                    clang_parseTranslationUnit(
+                        self.cx,
+                        name.as_ptr(),
+                        ptrs.as_ptr(),
+                        ptrs.len() as i32,
+                        files,
+                        count,
+                        CXTranslationUnit_DetailedPreprocessingRecord
+                            | CXTranslationUnit_PrecompiledPreamble,
+                    )
+                };
+                if raw.is_null() {
+                    bail!("clang_parseTranslationUnit failed");
+                }
+                let mut includes = HashSet::new();
+                unsafe {
+                    clang_getInclusions(
+                        raw,
+                        record_include,
+                        (&mut includes as *mut HashSet<PathBuf>).cast(),
+                    )
+                };
+                units.insert(
+                    path.to_owned(),
+                    TranslationUnit {
+                        raw,
+                        args: args.to_vec(),
+                        includes,
+                    },
+                );
+                Ok(())
+            })
+        })
+        .with_context(|| format!("parsing {}", path.display()))
+    }
+
     pub fn dispose_file(&self, path: &Path) {
         #[cfg(target_os = "macos")]
         crate::runtime::attach().expect("libclang was loaded when the index was created");
-        if let Some(tu) = self.units.lock().unwrap().remove(path) {
-            unsafe { clang_disposeTranslationUnit(tu) };
+        if let Some(unit) = self.units.lock().unwrap().remove(path) {
+            unsafe { clang_disposeTranslationUnit(unit.raw) };
         }
     }
 }
@@ -111,12 +175,9 @@ impl Drop for ClangIndex {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         crate::runtime::attach().expect("libclang was loaded when the index was created");
-        // Dispose all cached TUs first.
-        let units = self.units.lock().unwrap();
-        for tu in units.values() {
-            unsafe { clang_disposeTranslationUnit(*tu) };
+        for unit in self.units.get_mut().unwrap().values() {
+            unsafe { clang_disposeTranslationUnit(unit.raw) };
         }
-        drop(units);
         unsafe { clang_disposeIndex(self.cx) };
     }
 }

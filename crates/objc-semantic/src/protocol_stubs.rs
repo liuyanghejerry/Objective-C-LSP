@@ -41,7 +41,7 @@ impl ClangIndex {
         crate::runtime::attach()?;
         let units = self.units.lock().unwrap();
         let tu = match units.get(path) {
-            Some(tu) => *tu,
+            Some(tu) => tu.raw,
             None => return Ok(vec![]),
         };
 

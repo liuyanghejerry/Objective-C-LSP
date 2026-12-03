@@ -1,6 +1,7 @@
 use anyhow::Result;
 use tracing_subscriber::EnvFilter;
 
+mod analyzer;
 mod capabilities;
 mod dispatch;
 mod server;

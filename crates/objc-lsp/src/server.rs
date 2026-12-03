@@ -2,48 +2,56 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::analyzer::{Analyzer, Job, Report};
+use objc_semantic::source::{file_path, file_uri};
+use objc_syntax::parser::ParsedFile;
 
 use anyhow::Result;
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Notification as _,
-    PublishDiagnostics,
+    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
+    Notification as _, PublishDiagnostics,
 };
 use lsp_types::request::{
     CallHierarchyIncomingCalls, CallHierarchyOutgoingCalls, CallHierarchyPrepare,
-    CodeActionRequest, Completion, DocumentSymbolRequest, Formatting, FoldingRangeRequest,
-    GotoDeclaration, GotoDefinition,
-    GotoImplementation, HoverRequest, InlayHintRequest, References, Rename,
-    Request as _, SemanticTokensFullRequest, TypeHierarchyPrepare, TypeHierarchySubtypes,
-    TypeHierarchySupertypes, WorkspaceSymbolRequest,
+    CodeActionRequest, Completion, DocumentSymbolRequest, FoldingRangeRequest, Formatting,
+    GotoDeclaration, GotoDefinition, GotoImplementation, HoverRequest, InlayHintRequest,
+    PrepareRenameRequest, References, Rename, Request as _, SemanticTokensFullRequest,
+    TypeHierarchyPrepare, TypeHierarchySubtypes, TypeHierarchySupertypes, WorkspaceSymbolRequest,
 };
 use lsp_types::{
-    CallHierarchyIncomingCallsParams, CallHierarchyOutgoingCallsParams,
-    CallHierarchyPrepareParams, CodeAction, CodeActionParams,
-    DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DocumentFormattingParams, FoldingRangeParams,
-    GotoDefinitionParams, HoverParams, InitializeParams,
-    InitializeResult, InlayHintParams, Location, PublishDiagnosticsParams, ReferenceParams,
-    RenameParams, SemanticTokensParams, ServerInfo, SymbolInformation, SymbolKind,
-    TypeHierarchyPrepareParams, TypeHierarchySubtypesParams, TypeHierarchySupertypesParams,
-    Uri, WorkspaceSymbolParams,
+    CallHierarchyIncomingCallsParams, CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams,
+    CodeAction, CodeActionParams, Diagnostic, DidChangeTextDocumentParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    DocumentFormattingParams, FoldingRangeParams, GotoDefinitionParams, HoverParams,
+    InitializeParams, InitializeResult, InlayHintParams, Location, PublishDiagnosticsParams,
+    ReferenceParams, RenameParams, SemanticTokensParams, ServerInfo, SymbolInformation, SymbolKind,
+    TypeHierarchyPrepareParams, TypeHierarchySubtypesParams, TypeHierarchySupertypesParams, Uri,
+    WorkspaceSymbolParams,
 };
 
-use objc_project::{compile_db::CompileCommandsDb, sdk, FlagResolver};
-use objc_semantic::ClangIndex;
-use objc_store::{IndexStore, SymbolInput};
-use objc_syntax::{flat_symbols, inlay_hints::inlay_hints, symbols::document_symbols, tokens::semantic_tokens_full, ObjcParser};
-use objc_syntax::folding::folding_ranges;
 use objc_intelligence::code_actions::{syntax_code_actions, CodeActionContext};
 use objc_intelligence::nullability::nullability_diagnostics;
+use objc_project::{compile_db::CompileCommandsDb, sdk, xcodeproj::XcodeProject, FlagResolver};
+use objc_semantic::ClangIndex;
+use objc_store::{IndexStore, SymbolInput};
+use objc_syntax::folding::folding_ranges;
+use objc_syntax::{
+    flat_symbols, inlay_hints::inlay_hints, symbols::document_symbols,
+    tokens::semantic_tokens_full, ObjcParser,
+};
 
 use crate::capabilities::server_capabilities;
 
 /// Per-document state.
 struct Document {
-    _uri: Uri,
-    content: String,
+    path: Option<PathBuf>,
+    parsed: ParsedFile,
+    version: i32,
+    diagnostics: Vec<Diagnostic>,
+    analysis_ticket: Option<Arc<()>>,
 }
 
 /// All server state.
@@ -65,11 +73,11 @@ fn bool_true() -> bool { true }
 pub struct Server {
     connection: Connection,
     documents: HashMap<Uri, Document>,
-    parser: Arc<Mutex<ObjcParser>>,
+    parser: ObjcParser,
     /// libclang index for type-aware features.
-    clang_index: Arc<ClangIndex>,
+    clang_index: ClangIndex,
     /// Resolves per-file compile flags (from compile_commands.json or xcodeproj).
-    flag_resolver: Option<Arc<dyn FlagResolver>>,
+    flag_resolvers: Vec<Box<dyn FlagResolver>>,
     /// Default SDK / GNUstep include flags (always prepended).
     base_flags: Vec<String>,
     /// Extra flags forwarded from VS Code settings.
@@ -78,22 +86,31 @@ pub struct Server {
     store: Arc<IndexStore>,
     /// Feature flags from client initializationOptions.
     enable_nullability_checks: bool,
-    enable_static_analyzer: bool,
+    analyzer: Option<Analyzer>,
+    workspace_root: Option<PathBuf>,
 }
 
 impl Server {
-    fn new(connection: Connection, workspace_root: Option<PathBuf>, opts: InitOptions) -> Result<Self> {
-        // Best-effort: load compile_commands.json from the workspace root.
-        let flag_resolver: Option<Arc<dyn FlagResolver>> = workspace_root
-            .as_deref()
-            .and_then(CompileCommandsDb::find_and_load)
-            .map(|db| Arc::new(db) as Arc<dyn FlagResolver>);
+    fn new(
+        connection: Connection,
+        workspace_root: Option<PathBuf>,
+        opts: InitOptions,
+    ) -> Result<Self> {
+        let mut flag_resolvers: Vec<Box<dyn FlagResolver>> = Vec::new();
+        if let Some(root) = &workspace_root {
+            if let Some(db) = CompileCommandsDb::find_and_load(root) {
+                flag_resolvers.push(Box::new(db));
+            }
+            if let Some(project) = XcodeProject::find_and_load(root) {
+                flag_resolvers.push(Box::new(project));
+            }
+        }
 
         let base_flags = sdk::workspace_include_flags(workspace_root.as_deref());
         tracing::info!("Server::new: base_flags = {:?}", base_flags);
 
         tracing::info!("Server::new: creating ClangIndex...");
-        let clang_index = Arc::new(ClangIndex::new()?);
+        let clang_index = ClangIndex::new()?;
         tracing::info!("Server::new: ClangIndex created");
 
         tracing::info!("Server::new: creating IndexStore...");
@@ -101,7 +118,7 @@ impl Server {
         tracing::info!("Server::new: IndexStore created");
 
         tracing::info!("Server::new: creating ObjcParser...");
-        let parser = Arc::new(Mutex::new(ObjcParser::new()?));
+        let parser = ObjcParser::new()?;
         tracing::info!("Server::new: ObjcParser created");
         tracing::info!("Server::new: Server ready");
 
@@ -110,12 +127,13 @@ impl Server {
             documents: HashMap::new(),
             parser,
             clang_index,
-            flag_resolver,
+            flag_resolvers,
+            workspace_root,
             base_flags,
             extra_flags: opts.extra_compiler_flags.unwrap_or_default(),
             store,
             enable_nullability_checks: opts.enable_nullability_checks,
-            enable_static_analyzer: opts.enable_static_analyzer,
+            analyzer: opts.enable_static_analyzer.then(Analyzer::new),
         })
     }
     // -----------------------------------------------------------------------
@@ -125,10 +143,9 @@ impl Server {
     /// Resolve compilation flags for a file: compile_db flags + base SDK flags + extra flags.
     fn flags_for(&self, path: &Path) -> Vec<String> {
         let mut flags = self.base_flags.clone();
-        if let Some(resolver) = &self.flag_resolver {
-            if let Some(cf) = resolver.flags_for(path) {
-                flags.extend(cf.args);
-            }
+        if let Some(config) = self.flag_resolvers.iter().find_map(|r| r.flags_for(path)) {
+            flags.push(format!("-working-directory={}", config.working_dir.display()));
+            flags.extend(config.args);
         }
         flags.extend(self.extra_flags.clone());
         // Tell clang the language explicitly for header files — without this,
@@ -138,46 +155,6 @@ impl Server {
             flags.insert(0, "-x".to_owned());
         }
         flags
-    }
-
-    /// URI → filesystem path (strips `file://` prefix, percent-decodes path).
-    fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
-        let s = uri.as_str();
-        let p = s.strip_prefix("file://")?;
-        // Percent-decode %XX sequences so that filenames with '+' (%2B),
-        // spaces (%20), etc. resolve to the correct on-disk path.
-        let decoded = Self::percent_decode(p);
-        Some(PathBuf::from(decoded))
-    }
-
-    /// Decode percent-encoded sequences in a URI path component.
-    fn percent_decode(s: &str) -> String {
-        let bytes = s.as_bytes();
-        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let (Some(hi), Some(lo)) =
-                    (Self::hex_val(bytes[i + 1]), Self::hex_val(bytes[i + 2]))
-                {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                    continue;
-                }
-            }
-            out.push(bytes[i]);
-            i += 1;
-        }
-        String::from_utf8_lossy(&out).into_owned()
-    }
-
-    fn hex_val(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -196,6 +173,7 @@ impl Server {
             References::METHOD => self.on_references(req)?,
             GotoImplementation::METHOD => self.on_goto_implementation(req)?,
             InlayHintRequest::METHOD => self.on_inlay_hint(req)?,
+            PrepareRenameRequest::METHOD => self.on_prepare_rename(req)?,
             Rename::METHOD => self.on_rename(req)?,
             CodeActionRequest::METHOD => self.on_code_action(req)?,
             WorkspaceSymbolRequest::METHOD => self.on_workspace_symbol(req)?,
@@ -220,6 +198,7 @@ impl Server {
         match notif.method.as_str() {
             DidOpenTextDocument::METHOD => self.on_did_open(notif)?,
             DidChangeTextDocument::METHOD => self.on_did_change(notif)?,
+            DidSaveTextDocument::METHOD => self.on_did_save(notif)?,
             DidCloseTextDocument::METHOD => self.on_did_close(notif)?,
             _ => {}
         }
@@ -232,61 +211,92 @@ impl Server {
 
     fn on_did_open(&mut self, notif: Notification) -> Result<()> {
         let params: DidOpenTextDocumentParams = serde_json::from_value(notif.params)?;
-        let uri = params.text_document.uri.clone();
-        let content = params.text_document.text.clone();
+        let doc = params.text_document;
+        self.set_document(doc.uri, doc.version, doc.text)
+    }
+
+    fn set_document(&mut self, uri: Uri, version: i32, text: String) -> Result<()> {
+        let path = file_path(&uri);
+        let parsed = self.parser.parse(text)?;
+        if let Some(path) = &path {
+            self.index_content(path, &parsed);
+        }
         self.documents.insert(
             uri.clone(),
             Document {
-                _uri: uri.clone(),
-                content: content.clone(),
+                path,
+                parsed,
+                version,
+                diagnostics: Vec::new(),
+                analysis_ticket: None,
             },
         );
-        self.index_content(&uri, &content);
-        self.publish_diagnostics(&uri, &content)?;
-        Ok(())
+        self.refresh_document_and_dependents(&uri)
     }
 
     fn on_did_change(&mut self, notif: Notification) -> Result<()> {
         let params: DidChangeTextDocumentParams = serde_json::from_value(notif.params)?;
-        let uri = params.text_document.uri.clone();
-        // We requested FULL sync, so the last change contains the whole text.
-        if let Some(change) = params.content_changes.into_iter().last() {
-            let content = change.text.clone();
-            if let Some(doc) = self.documents.get_mut(&uri) {
-                doc.content = content.clone();
+        let doc = params.text_document;
+        if self
+            .documents
+            .get(&doc.uri)
+            .is_some_and(|current| doc.version > current.version)
+        {
+            if let Some(change) = params.content_changes.into_iter().last() {
+                self.set_document(doc.uri, doc.version, change.text)?;
             }
-            self.index_content(&uri, &content);
-            self.publish_diagnostics(&uri, &content)?;
+        }
+        Ok(())
+    }
+
+    fn on_did_save(&mut self, notif: Notification) -> Result<()> {
+        let params: DidSaveTextDocumentParams = serde_json::from_value(notif.params)?;
+        let uri = params.text_document.uri;
+        let Some(doc) = self.documents.get(&uri) else {
+            return Ok(());
+        };
+        let version = doc.version;
+        if let Some(text) = params.text.filter(|t| t != &doc.parsed.source) {
+            self.set_document(uri.clone(), version, text)?;
+        } else {
+            self.refresh_document_and_dependents(&uri)?;
+        }
+        if let (Some(analyzer), Some(path)) = (&self.analyzer, file_path(&uri)) {
+            let flags = self.flags_for(&path);
+            let doc = self.documents.get_mut(&uri).unwrap();
+            let ticket = doc.analysis_ticket.insert(Arc::new(()));
+            analyzer.jobs.send(Job {
+                uri,
+                path,
+                flags,
+                text: doc.parsed.source.clone(),
+                ticket: Arc::downgrade(ticket),
+            })?;
         }
         Ok(())
     }
 
     fn on_did_close(&mut self, notif: Notification) -> Result<()> {
         let params: DidCloseTextDocumentParams = serde_json::from_value(notif.params)?;
-        let uri = &params.text_document.uri;
-        self.documents.remove(uri);
-        if let Some(path) = Self::uri_to_path(uri) {
+        let uri = params.text_document.uri;
+        self.documents.remove(&uri);
+        if let Some(path) = file_path(&uri) {
             self.clang_index.dispose_file(&path);
         }
-        Ok(())
+        self.send_diagnostics(&uri, Vec::new(), None)?;
+        self.refresh_document_and_dependents(&uri)
     }
 
-    /// Index the symbols in `content` into the workspace store.
-    fn index_content(&self, uri: &Uri, content: &str) {
-        let path_str = match Self::uri_to_path(uri) {
-            Some(p) => p.to_string_lossy().into_owned(),
-            None => return,
-        };
-        let mut parser = self.parser.lock().unwrap();
-        let parsed = match parser.parse(content) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::debug!("index_content: parse failed for {path_str}: {e}");
-                return;
-            }
-        };
-        drop(parser);
-        let flat = match flat_symbols(&parsed) {
+    fn buffers(&self) -> Vec<(&Path, &str)> {
+        self.documents
+            .values()
+            .filter_map(|doc| Some((doc.path.as_deref()?, doc.parsed.source.as_str())))
+            .collect()
+    }
+
+    fn index_content(&self, path: &Path, parsed: &ParsedFile) {
+        let path_str = path.to_string_lossy();
+        let flat = match flat_symbols(parsed) {
             Ok(f) => f,
             Err(e) => {
                 tracing::debug!("index_content: flat_symbols failed: {e}");
@@ -322,17 +332,10 @@ impl Server {
 
         let uri = &params.text_document.uri;
         let result = if let Some(doc) = self.documents.get(uri) {
-            let mut parser = self.parser.lock().unwrap();
-            match parser.parse(&doc.content) {
-                Ok(parsed) => match document_symbols(&parsed) {
-                    Ok(syms) => serde_json::to_value(syms)?,
-                    Err(e) => {
-                        tracing::warn!("documentSymbol error: {e}");
-                        serde_json::Value::Array(vec![])
-                    }
-                },
+            match document_symbols(&doc.parsed) {
+                Ok(syms) => serde_json::to_value(syms)?,
                 Err(e) => {
-                    tracing::warn!("documentSymbol parse error for {:?}: {e}", uri.as_str());
+                    tracing::warn!("documentSymbol error: {e}");
                     serde_json::Value::Array(vec![])
                 }
             }
@@ -350,7 +353,7 @@ impl Server {
         let uri = &params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
 
-        let result = if let Some(path) = Self::uri_to_path(uri) {
+        let result = if let Some(path) = file_path(uri) {
             match self.clang_index.hover_at(&path, pos) {
                 Ok(Some(hover)) => serde_json::to_value(hover)?,
                 Ok(None) => serde_json::Value::Null,
@@ -375,11 +378,10 @@ impl Server {
         let uri = &params.text_document_position.text_document.uri;
         let pos = params.text_document_position.position;
 
-        let items = if let Some(path) = Self::uri_to_path(uri) {
+        let items = if let Some(path) = file_path(uri) {
             // Pass the current (possibly unsaved) buffer content so libclang
             // can complete without reading stale files from disk.
-            let content = self.documents.get(uri).map(|d| d.content.as_str());
-            match self.clang_index.completions_at(&path, pos, content) {
+            match self.clang_index.complete_with_buffers(&path, pos, &self.buffers()) {
                 Ok(items) => items,
                 Err(e) => {
                     tracing::warn!("completion error: {e}");
@@ -404,7 +406,7 @@ impl Server {
         let uri = &params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
 
-        let result = if let Some(path) = Self::uri_to_path(uri) {
+        let result = if let Some(path) = file_path(uri) {
             match self.clang_index.definition_at(&path, pos) {
                 Ok(Some(loc)) => serde_json::to_value(loc)?,
                 Ok(None) => serde_json::Value::Null,
@@ -428,7 +430,7 @@ impl Server {
         let uri = &params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
 
-        let result = if let Some(path) = Self::uri_to_path(uri) {
+        let result = if let Some(path) = file_path(uri) {
             match self.clang_index.declaration_at(&path, pos) {
                 Ok(Some(loc)) => serde_json::to_value(loc)?,
                 Ok(None) => serde_json::Value::Null,
@@ -452,7 +454,7 @@ impl Server {
         let pos = params.text_document_position.position;
         let include_decl = params.context.include_declaration;
 
-        let result = if let Some(path) = Self::uri_to_path(uri) {
+        let result = if let Some(path) = file_path(uri) {
             match self.clang_index.references_at(&path, pos, include_decl) {
                 Ok(locs) if !locs.is_empty() => serde_json::to_value(locs)?,
                 Ok(_) => serde_json::Value::Null,
@@ -476,17 +478,10 @@ impl Server {
         let uri = &params.text_document.uri;
 
         let result = if let Some(doc) = self.documents.get(uri) {
-            let mut parser = self.parser.lock().unwrap();
-            match parser.parse(&doc.content) {
-                Ok(parsed) => match semantic_tokens_full(&parsed) {
-                    Ok(toks) => serde_json::to_value(toks)?,
-                    Err(e) => {
-                        tracing::warn!("semantic tokens error: {e}");
-                        serde_json::Value::Null
-                    }
-                },
+            match semantic_tokens_full(&doc.parsed) {
+                Ok(toks) => serde_json::to_value(toks)?,
                 Err(e) => {
-                    tracing::warn!("parse error for semantic tokens: {e}");
+                    tracing::warn!("semantic tokens error: {e}");
                     serde_json::Value::Null
                 }
             }
@@ -505,7 +500,7 @@ impl Server {
         let uri = &params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
 
-        let result = if let Some(path) = Self::uri_to_path(uri) {
+        let result = if let Some(path) = file_path(uri) {
             match self.clang_index.implementations_of(&path, pos) {
                 Ok(locs) if !locs.is_empty() => serde_json::to_value(locs)?,
                 Ok(_) => serde_json::Value::Null,
@@ -530,18 +525,11 @@ impl Server {
         let range = params.range;
 
         let result = if let Some(doc) = self.documents.get(uri) {
-            let mut parser = self.parser.lock().unwrap();
-            match parser.parse(&doc.content) {
-                Ok(parsed) => match inlay_hints(&parsed, Some(range)) {
-                    Ok(hints) if !hints.is_empty() => serde_json::to_value(hints)?,
-                    Ok(_) => serde_json::Value::Array(vec![]),
-                    Err(e) => {
-                        tracing::warn!("inlay hints error: {e}");
-                        serde_json::Value::Array(vec![])
-                    }
-                },
+            match inlay_hints(&doc.parsed, Some(range)) {
+                Ok(hints) if !hints.is_empty() => serde_json::to_value(hints)?,
+                Ok(_) => serde_json::Value::Array(vec![]),
                 Err(e) => {
-                    tracing::warn!("parse error for inlay hints: {e}");
+                    tracing::warn!("inlay hints error: {e}");
                     serde_json::Value::Array(vec![])
                 }
             }
@@ -554,27 +542,67 @@ impl Server {
         Ok(())
     }
 
-    fn on_rename(&mut self, req: Request) -> Result<()> {
+    fn on_prepare_rename(&self, req: Request) -> Result<()> {
+        let (id, params): (_, lsp_types::TextDocumentPositionParams) =
+            req.extract(PrepareRenameRequest::METHOD)?;
+        let result = match file_path(&params.text_document.uri) {
+            Some(path) => self.clang_index.prepare_rename_at(&path, params.position)?,
+            None => None,
+        };
+        self.connection
+            .sender
+            .send(Message::Response(Response::new_ok(id, result)))?;
+        Ok(())
+    }
+
+    fn rename_candidates(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.workspace_root.iter().flat_map(|root| {
+            walkdir::WalkDir::new(root)
+                .into_iter()
+                .filter_entry(|entry| {
+                    let name = entry.file_name().to_string_lossy();
+                    entry.depth() == 0
+                        || !entry.file_type().is_dir()
+                        || !(name.starts_with('.')
+                            || matches!(
+                                name.as_ref(),
+                                "build" | "DerivedData" | "node_modules" | "target"
+                            ))
+                })
+                .filter_map(|entry| {
+                    let entry = entry.ok()?;
+                    let path = entry.path();
+                    let ext = path.extension()?.to_str()?;
+                    (entry.file_type().is_file()
+                        && matches!(ext, "m" | "mm" | "h" | "c" | "cc" | "cpp" | "hpp"))
+                    .then(|| entry.into_path())
+                })
+        })
+    }
+
+    fn on_rename(&self, req: Request) -> Result<()> {
         let (id, params): (RequestId, RenameParams) = req.extract(Rename::METHOD)?;
         let uri = &params.text_document_position.text_document.uri;
-        let pos = params.text_document_position.position;
-        let new_name = &params.new_name;
-
-        let result = if let Some(path) = Self::uri_to_path(uri) {
-            match self.clang_index.rename_across_all_files(&path, pos, new_name) {
-                Ok(Some(edit)) => serde_json::to_value(edit)?,
-                Ok(None) => serde_json::Value::Null,
-                Err(e) => {
-                    tracing::warn!("rename error: {e}");
-                    serde_json::Value::Null
-                }
-            }
-        } else {
-            serde_json::Value::Null
+        let result = match file_path(uri) {
+            Some(path) => self.clang_index.rename_in_project(
+                &path,
+                params.text_document_position.position,
+                &params.new_name,
+                self.rename_candidates(),
+                |p| self.flags_for(p),
+                &self.buffers(),
+            ),
+            None => Ok(None),
         };
-
-        let resp = Response::new_ok(id, result);
-        self.connection.sender.send(Message::Response(resp))?;
+        let response = match result {
+            Ok(edit) => Response::new_ok(id, edit),
+            Err(error) => Response::new_err(
+                id,
+                lsp_server::ErrorCode::RequestFailed as i32,
+                error.to_string(),
+            ),
+        };
+        self.connection.sender.send(Message::Response(response))?;
         Ok(())
     }
 
@@ -587,7 +615,7 @@ impl Server {
         let mut all_actions: Vec<CodeAction> = Vec::new();
 
         // 1. libclang-based actions (protocol stubs, etc.)
-        if let Some(path) = Self::uri_to_path(uri) {
+        if let Some(path) = file_path(uri) {
             match self.clang_index.code_actions_at(&path, range, uri) {
                 Ok(actions) => all_actions.extend(actions),
                 Err(e) => tracing::warn!("code action (semantic) error: {e}"),
@@ -602,7 +630,7 @@ impl Server {
                 .unwrap_or("");
             let ctx = CodeActionContext {
                 uri,
-                source: &doc.content.clone(),
+                source: &doc.parsed.source,
                 extension: ext,
             };
             match syntax_code_actions(&ctx) {
@@ -638,7 +666,7 @@ impl Server {
         let symbols: Vec<SymbolInformation> = records
             .into_iter()
             .filter_map(|rec| {
-                let uri = format!("file://{}", rec.file_path).parse().ok()?;
+                let uri = file_uri(Path::new(&rec.file_path))?;
                 let range = lsp_types::Range {
                     start: lsp_types::Position { line: rec.line, character: rec.col },
                     end:   lsp_types::Position { line: rec.line, character: rec.col },
@@ -672,8 +700,8 @@ impl Server {
         let uri = &params.text_document.uri;
         tracing::info!("on_formatting: uri={:?}", uri.as_str());
 
-        let result = if let (Some(path), Some(doc)) = (Self::uri_to_path(uri), self.documents.get(uri)) {
-            match objc_semantic::formatting::format_document(&path, &doc.content) {
+        let result = if let (Some(path), Some(doc)) = (file_path(uri), self.documents.get(uri)) {
+            match objc_semantic::formatting::format_document(&path, &doc.parsed.source) {
                 Ok(edits) if !edits.is_empty() => {
                     tracing::info!("on_formatting: returning {} edit(s)", edits.len());
                     serde_json::to_value(edits)?
@@ -703,18 +731,11 @@ impl Server {
         let uri = &params.text_document.uri;
 
         let result = if let Some(doc) = self.documents.get(uri) {
-            let mut parser = self.parser.lock().unwrap();
-            match parser.parse(&doc.content) {
-                Ok(parsed) => match folding_ranges(&parsed) {
-                    Ok(ranges) if !ranges.is_empty() => serde_json::to_value(ranges)?,
-                    Ok(_) => serde_json::Value::Array(vec![]),
-                    Err(e) => {
-                        tracing::warn!("folding range error: {e}");
-                        serde_json::Value::Array(vec![])
-                    }
-                },
+            match folding_ranges(&doc.parsed) {
+                Ok(ranges) if !ranges.is_empty() => serde_json::to_value(ranges)?,
+                Ok(_) => serde_json::Value::Array(vec![]),
                 Err(e) => {
-                    tracing::warn!("parse error for folding ranges: {e}");
+                    tracing::warn!("folding range error: {e}");
                     serde_json::Value::Array(vec![])
                 }
             }
@@ -733,7 +754,7 @@ impl Server {
         let uri = &params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
 
-        let result = if let Some(path) = Self::uri_to_path(uri) {
+        let result = if let Some(path) = file_path(uri) {
             match self.clang_index.call_hierarchy_prepare(&path, pos) {
                 Ok(Some(item)) => serde_json::to_value(vec![item])?,
                 Ok(None) => serde_json::Value::Null,
@@ -795,7 +816,7 @@ impl Server {
         let uri = &params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
 
-        let result = if let Some(path) = Self::uri_to_path(uri) {
+        let result = if let Some(path) = file_path(uri) {
             match self.clang_index.type_hierarchy_prepare(&path, pos) {
                 Ok(Some(item)) => serde_json::to_value(vec![item])?,
                 Ok(None) => serde_json::Value::Null,
@@ -854,48 +875,71 @@ impl Server {
     // Diagnostics
     // -----------------------------------------------------------------------
 
-    fn publish_diagnostics(&self, uri: &Uri, content: &str) -> Result<()> {
-        let diagnostics = if let Some(path) = Self::uri_to_path(uri) {
-            let flags = self.flags_for(&path);
-            tracing::info!("publish_diagnostics: parsing {:?} with {} flags", path, flags.len());
-            match self.clang_index.parse_file(&path, &flags) {
-                Ok(()) => {
-                    let mut diags = match self.clang_index.diagnostics_for(&path) {
-                        Ok(d) => d,
-                        Err(e) => {
-                            tracing::warn!("diagnostics_for error: {e}");
-                            vec![]
-                        }
-                    };
-                    // Merge static analyzer diagnostics (gated by config).
-                    if self.enable_static_analyzer {
-                        match self.clang_index.analyzer_diagnostics_for(&path, &flags) {
-                            Ok(analyzer_diags) => diags.extend(analyzer_diags),
-                            Err(e) => tracing::debug!("analyzer skipped: {e}"),
-                        }
-                    }
-                    // Merge nullability diagnostics (gated by config).
-                    if self.enable_nullability_checks {
-                        let ext = path.extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("");
-                        diags.extend(nullability_diagnostics(content, ext));
-                    }
-                    diags
+    fn refresh_document_and_dependents(&mut self, uri: &Uri) -> Result<()> {
+        let affected = file_path(uri)
+            .map(|p| self.clang_index.dependents(&p))
+            .unwrap_or_default();
+        let mut uris: Vec<_> = self
+            .documents
+            .iter()
+            .filter(|(other, doc)| {
+                *other != uri && doc.path.as_ref().is_some_and(|p| affected.contains(p))
+            })
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        if self.documents.contains_key(uri) {
+            uris.insert(0, uri.clone());
+        }
+        for uri in uris {
+            let doc = &self.documents[&uri];
+            let mut diagnostics = Vec::new();
+            if let Some(path) = &doc.path {
+                let flags = self.flags_for(path);
+                match self
+                    .clang_index
+                    .update_file(path, &flags, &self.buffers())
+                    .and_then(|_| self.clang_index.diagnostics_for(path))
+                {
+                    Ok(found) => diagnostics = found,
+                    Err(error) => tracing::warn!("{}: {error:#}", path.display()),
                 }
-                Err(e) => {
-                    tracing::debug!("parse_file skipped (file may not be on disk): {e}");
-                    vec![]
+                if self.enable_nullability_checks {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or_default();
+                    diagnostics.extend(nullability_diagnostics(&doc.parsed.source, ext));
                 }
             }
-        } else {
-            vec![]
-        };
+            self.send_diagnostics(&uri, diagnostics.clone(), Some(doc.version))?;
+            let doc = self.documents.get_mut(&uri).unwrap();
+            doc.diagnostics = diagnostics;
+            doc.analysis_ticket = None;
+        }
+        Ok(())
+    }
 
+    fn analyzer_report(&self, report: Report) -> Result<()> {
+        if report.ticket.strong_count() > 0 {
+            if let Some(doc) = self.documents.get(&report.uri) {
+                let mut diagnostics = doc.diagnostics.clone();
+                diagnostics.extend(report.diagnostics);
+                self.send_diagnostics(&report.uri, diagnostics, Some(doc.version))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn send_diagnostics(
+        &self,
+        uri: &Uri,
+        diagnostics: Vec<Diagnostic>,
+        version: Option<i32>,
+    ) -> Result<()> {
         let params = PublishDiagnosticsParams {
             uri: uri.clone(),
             diagnostics,
-            version: None,
+            version,
         };
         let notif = Notification::new(PublishDiagnostics::METHOD.to_owned(), params);
         self.connection.sender.send(Message::Notification(notif))?;
@@ -943,16 +987,8 @@ pub fn run(connection: Connection) -> Result<()> {
         .workspace_folders
         .as_deref()
         .and_then(|f| f.first())
-        .and_then(|wf| {
-            let s = wf.uri.as_str();
-            s.strip_prefix("file://").map(PathBuf::from)
-        })
-        .or_else(|| {
-            init_params
-                .root_uri
-                .as_ref()
-                .and_then(|u| u.as_str().strip_prefix("file://").map(PathBuf::from))
-        });
+        .and_then(|wf| file_path(&wf.uri))
+        .or_else(|| init_params.root_uri.as_ref().and_then(file_path));
 
     tracing::info!(
         client = init_params
@@ -978,9 +1014,18 @@ pub fn run(connection: Connection) -> Result<()> {
 
     let mut server = Server::new(connection, workspace_root, opts)?;
 
-    // Main message loop.
+    let reports = server.analyzer.as_ref()
+        .map(|analyzer| analyzer.reports.clone())
+        .unwrap_or_else(crossbeam_channel::never);
     loop {
-        match server.connection.receiver.recv()? {
+        let message = crossbeam_channel::select! {
+            recv(server.connection.receiver) -> message => message?,
+            recv(reports) -> report => {
+                server.analyzer_report(report?)?;
+                continue;
+            }
+        };
+        match message {
             Message::Request(req) => {
                 if server.connection.handle_shutdown(&req)? {
                     break;

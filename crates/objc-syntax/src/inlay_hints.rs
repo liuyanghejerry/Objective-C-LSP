@@ -8,7 +8,7 @@
 //! Emits hints `name:` before `name` and `age:` before `42`.
 
 use anyhow::Result;
-use lsp_types::{InlayHint, InlayHintKind, InlayHintLabel, Position, Range};
+use lsp_types::{InlayHint, InlayHintKind, InlayHintLabel, Range};
 use tree_sitter::Node;
 
 use crate::parser::ParsedFile;
@@ -80,10 +80,7 @@ fn extract_message_hints(node: Node<'_>, src: &[u8], out: &mut Vec<InlayHint>) {
                         let kw = child.utf8_text(src).unwrap_or("");
                         let sp = expr.start_position();
                         out.push(InlayHint {
-                            position: Position {
-                                line: sp.row as u32,
-                                character: sp.column as u32,
-                            },
+                            position: crate::text::node_position(src, sp, expr.start_byte()),
                             label: InlayHintLabel::String(format!("{kw}:")),
                             kind: Some(InlayHintKind::PARAMETER),
                             text_edits: None,
@@ -109,6 +106,7 @@ fn extract_message_hints(node: Node<'_>, src: &[u8], out: &mut Vec<InlayHint>) {
 
 #[cfg(test)]
 mod tests {
+    use lsp_types::Position;
     use super::*;
     use crate::parser::ObjcParser;
 
