@@ -132,6 +132,8 @@ impl ClangIndex {
         &self,
         item: &TypeHierarchyItem,
     ) -> Result<Vec<TypeHierarchyItem>> {
+        #[cfg(target_os = "macos")]
+        crate::runtime::attach()?;
         let target_name = &item.name;
         let is_protocol = item.kind == SymbolKind::INTERFACE;
         let units = self.units.lock().unwrap();

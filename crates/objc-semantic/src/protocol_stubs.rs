@@ -37,6 +37,8 @@ impl ClangIndex {
         _range: Range,
         uri: &Uri,
     ) -> Result<Vec<CodeAction>> {
+        #[cfg(target_os = "macos")]
+        crate::runtime::attach()?;
         let units = self.units.lock().unwrap();
         let tu = match units.get(path) {
             Some(tu) => *tu,

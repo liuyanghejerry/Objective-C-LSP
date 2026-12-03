@@ -107,6 +107,8 @@ mod imp {
     where
         F: FnOnce() -> Result<T>,
     {
+        #[cfg(target_os = "macos")]
+        crate::runtime::attach()?;
         install_handlers();
 
         // Nested guard: the outer one already covers it.

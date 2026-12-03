@@ -29,6 +29,8 @@ impl ClangIndex {
     /// `exclude_declarations_from_pch = 1` skips PCH decls (faster),
     /// `display_diagnostics = 0` silences the console.
     pub fn new() -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        crate::runtime::attach()?;
         let cx = unsafe { clang_createIndex(1, 0) };
         if cx.is_null() {
             bail!("clang_createIndex returned null — is libclang installed?");
@@ -97,6 +99,8 @@ impl ClangIndex {
 
     /// Dispose a cached translation unit (e.g. when a file is closed).
     pub fn dispose_file(&self, path: &Path) {
+        #[cfg(target_os = "macos")]
+        crate::runtime::attach().expect("libclang was loaded when the index was created");
         if let Some(tu) = self.units.lock().unwrap().remove(path) {
             unsafe { clang_disposeTranslationUnit(tu) };
         }
@@ -105,6 +109,8 @@ impl ClangIndex {
 
 impl Drop for ClangIndex {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        crate::runtime::attach().expect("libclang was loaded when the index was created");
         // Dispose all cached TUs first.
         let units = self.units.lock().unwrap();
         for tu in units.values() {

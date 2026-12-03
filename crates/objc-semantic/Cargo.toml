@@ -8,9 +8,14 @@ license.workspace = true
 objc-syntax = { path = "../objc-syntax" }
 objc-store  = { path = "../objc-store" }
 
-clang-sys  = { workspace = true }
 lsp-types  = { workspace = true }
 tracing    = { workspace = true }
 anyhow     = { workspace = true }
 thiserror  = { workspace = true }
 libc       = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+clang-sys = { workspace = true, features = ["runtime"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+clang-sys = { workspace = true }

@@ -77,6 +77,8 @@ impl ClangIndex {
         &self,
         item: &CallHierarchyItem,
     ) -> Result<Vec<CallHierarchyIncomingCall>> {
+        #[cfg(target_os = "macos")]
+        crate::runtime::attach()?;
         let target_name = &item.name;
         let units = self.units.lock().unwrap();
         let mut results: HashMap<String, (CallHierarchyItem, Vec<Range>)> = HashMap::new();

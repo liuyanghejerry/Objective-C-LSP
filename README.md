@@ -115,7 +115,16 @@ objc-lsp uses a **dual-layer parsing architecture**: tree-sitter for fast, fault
 - **Rust** (stable, 1.75+) — for building the LSP server
 - **libclang** — provided by Xcode (macOS) or LLVM (Linux)
 
-On macOS with Xcode installed, libclang is available automatically. On Linux, install LLVM:
+On macOS, objc-lsp loads libclang from the selected Xcode at startup. Set
+your default in Xcode's Locations settings or with
+`sudo xcode-select --switch /Applications/Xcode_26.6.app`.
+To use another version for one editor or process, launch it with
+`DEVELOPER_DIR=/Applications/Xcode_26.3.app` in its environment, and restart
+the language server after switching. Versioned Xcode bundles do not need a
+symlink to `/Applications/Xcode.app`. For advanced setups, an explicit
+`LIBCLANG_PATH` overrides library discovery.
+
+On Linux, install LLVM:
 
 ```bash
 # Ubuntu/Debian
