@@ -51,9 +51,16 @@ extern "C" fn record_include(
     data: CXClientData,
 ) {
     if depth != 0 {
-        let path = cx_string(unsafe { clang_getFileName(file) });
+        // The include spelling can be a symlink, e.g. a CocoaPods public header.
+        let physical = cx_string(unsafe { clang_File_tryGetRealPathName(file) });
+        let path = if physical.is_empty() {
+            let path = PathBuf::from(cx_string(unsafe { clang_getFileName(file) }));
+            path.canonicalize().unwrap_or(path)
+        } else {
+            PathBuf::from(physical)
+        };
         let includes = unsafe { &mut *data.cast::<HashSet<PathBuf>>() };
-        includes.insert(PathBuf::from(path));
+        includes.insert(path);
     }
 }
 
@@ -72,6 +79,8 @@ impl ClangIndex {
     }
 
     pub fn dependents(&self, path: &Path) -> Vec<PathBuf> {
+        let real_path = path.canonicalize();
+        let path = real_path.as_deref().unwrap_or(path);
         self.units
             .lock()
             .unwrap()

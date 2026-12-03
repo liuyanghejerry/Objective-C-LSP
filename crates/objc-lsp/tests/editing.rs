@@ -274,6 +274,25 @@ fn editor_buffers_drive_diagnostics_and_dependent_translation_units() {
         .contains("not_on_disk"));
 }
 
+#[cfg(unix)]
+#[test]
+fn opening_a_symlinked_header_refreshes_an_already_open_implementation() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let header = write(&root.join("Private/Value.h"), "#define OLD 1\n");
+    let public = root.join("Public");
+    std::fs::create_dir(&public).unwrap();
+    std::os::unix::fs::symlink(&header, public.join("Value.h")).unwrap();
+    let text = "#include \"Public/Value.h\"\nint f(void) { return LIVE; }\n";
+    let source = write(&root.join("User.m"), text);
+    let mut client = Client::start(&root, json!({}));
+    assert!(client.open(&source, text).diagnostics[0]
+        .message
+        .contains("LIVE"));
+    client.open(&header, "#define LIVE 2\n");
+    assert!(client.diagnostics(&source).diagnostics.is_empty());
+}
+
 #[test]
 fn analyzer_reports_driver_findings_only_after_save() {
     #[cfg(target_os = "macos")]
