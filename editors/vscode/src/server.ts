@@ -32,15 +32,6 @@ export async function startClient(
   const serverOptions: ServerOptions = {
     command: serverBin,
     args: ["--log-level", config.logLevel],
-    options: {
-      env: {
-        ...process.env,
-        // Ensure dyld can resolve libclang.dylib at runtime.
-        // Using Xcode's bundled libclang (Apple clang 17) which correctly
-        // handles iOS 26.2 / macOS 26 SDKs. Homebrew LLVM 22 conflicts.
-        DYLD_LIBRARY_PATH: `/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib${process.env.DYLD_LIBRARY_PATH ? ':' + process.env.DYLD_LIBRARY_PATH : ''}`,
-      },
-    },
   };
   const clientOptions: LanguageClientOptions = {
     documentSelector: [

@@ -9,7 +9,22 @@ use std::time::{Duration, Instant};
 use lsp_server::{Message, RequestId};
 use serde_json::json;
 
-const LIBCLANG: &str = "Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib";
+const XCODE_LIBCLANG: &str = "Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib";
+
+#[test]
+fn server_has_no_launch_time_dependency_on_libclang() {
+    let output = Command::new("/usr/bin/otool")
+        .args(["-L", env!("CARGO_BIN_EXE_objc-lsp")])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let dependencies = String::from_utf8(output.stdout).unwrap();
+    assert!(!dependencies.contains("libclang.dylib"), "{dependencies}");
+}
 
 fn smoke_test(developer_override: Option<&Path>, expected_library: &Path) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_objc-lsp"));
@@ -90,14 +105,19 @@ fn selects_default_and_versioned_xcode_paths() {
     );
     let selection = String::from_utf8(selection.stdout).unwrap();
     let developer = Path::new(selection.trim_end_matches(['\r', '\n']));
-    smoke_test(None, &developer.join(LIBCLANG));
+    let libclang = if developer.join(XCODE_LIBCLANG).is_file() {
+        XCODE_LIBCLANG
+    } else {
+        "usr/lib/libclang.dylib" // Standalone Command Line Tools.
+    };
+    smoke_test(None, &developer.join(libclang));
 
     let tmp = tempfile::tempdir().unwrap();
     let bundle = tmp.path().join("Xcode 26.6.app");
     let alias = bundle.join("Contents/Developer");
     std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
     symlink(developer, &alias).unwrap();
-    let library = alias.join(LIBCLANG);
+    let library = alias.join(libclang);
     smoke_test(Some(&bundle), &library);
     smoke_test(Some(&alias), &library);
 }
