@@ -90,7 +90,7 @@ pub fn nullability_diagnostics(source: &str, extension: &str) -> Vec<Diagnostic>
         // Check for pointer types (*) without nullability annotation.
         if has_unannotated_pointer(trimmed) {
             // Point at the `*` character for a precise diagnostic location.
-            let col = line.find('*').unwrap_or(0) as u32;
+            let col = objc_syntax::text::utf16_len(line.split('*').next().unwrap_or_default());
             diags.push(Diagnostic {
                 range: Range {
                     start: Position {

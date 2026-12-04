@@ -31,11 +31,11 @@ jobs:
         if: runner.os == 'macOS'
         run: sudo xcode-select -s /Applications/Xcode.app
 
-      - name: Install libclang
+      - name: Install Clang and libclang
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libclang-dev
+          sudo apt-get install -y clang libclang-dev
           # clang-sys needs LIBCLANG_PATH on Ubuntu where libclang lives under /usr/lib/llvm-XX/lib/
           LIBCLANG_SO=$(find /usr/lib -name 'libclang.so' -o -name 'libclang-*.so' 2>/dev/null | head -1)
           if [ -z "$LIBCLANG_SO" ]; then

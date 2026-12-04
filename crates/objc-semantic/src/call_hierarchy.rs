@@ -9,7 +9,6 @@
 //! nodes in translation units.
 
 use std::collections::HashMap;
-use std::ffi::CStr;
 use std::path::Path;
 
 use anyhow::Result;
@@ -21,6 +20,7 @@ use lsp_types::{
 
 use crate::crash_guard::with_crash_guard;
 use crate::index::ClangIndex;
+use crate::source::cx_string;
 
 impl ClangIndex {
     /// Prepare the call hierarchy item at the given position.
@@ -35,7 +35,7 @@ impl ClangIndex {
         let tu = {
             let units = self.units.lock().unwrap();
             match units.get(path) {
-                Some(tu) => *tu,
+                Some(tu) => tu.raw,
                 None => return Ok(None),
             }
         };
@@ -46,6 +46,7 @@ impl ClangIndex {
             if file.is_null() {
                 return Ok(None);
             }
+            let pos = crate::source::clang_position(tu, file, pos);
             let location = unsafe { clang_getLocation(tu, file, pos.line + 1, pos.character + 1) };
             let cursor = unsafe { clang_getCursor(tu, location) };
             if unsafe { clang_Cursor_isNull(cursor) } != 0 {
@@ -79,21 +80,23 @@ impl ClangIndex {
     ) -> Result<Vec<CallHierarchyIncomingCall>> {
         #[cfg(target_os = "macos")]
         crate::runtime::attach()?;
-        let target_name = &item.name;
+        let resolved = match (&item.data, crate::source::file_path(&item.uri)) {
+            (None, Some(path)) => self.call_hierarchy_prepare(&path, item.selection_range.start)?,
+            _ => None,
+        };
+        let target = resolved
+            .as_ref()
+            .filter(|current| current.name == item.name)
+            .unwrap_or(item);
         let units = self.units.lock().unwrap();
-        let mut results: HashMap<String, (CallHierarchyItem, Vec<Range>)> = HashMap::new();
-
-        for (_path, &tu) in units.iter() {
-            let root = unsafe { clang_getTranslationUnitCursor(tu) };
-
+        let mut results = CallSites::new();
+        let mut ctx = IncomingCtx { target, results: &mut results };
+        for unit in units.values() {
             unsafe {
                 clang_visitChildren(
-                    root,
+                    clang_getTranslationUnitCursor(unit.raw),
                     incoming_visitor,
-                    &IncomingCtx {
-                        target_name: target_name.clone(),
-                        results: &mut results as *mut _ as *mut std::ffi::c_void,
-                    } as *const IncomingCtx as *mut std::ffi::c_void,
+                    (&mut ctx as *mut IncomingCtx<'_>).cast(),
                 );
             }
         }
@@ -113,7 +116,7 @@ impl ClangIndex {
         item: &CallHierarchyItem,
     ) -> Result<Vec<CallHierarchyOutgoingCall>> {
         // Find the TU and cursor for the item.
-        let item_path = uri_to_path(&item.uri);
+        let item_path = crate::source::file_path(&item.uri);
         let item_path = match item_path {
             Some(p) => p,
             None => return Ok(vec![]),
@@ -122,7 +125,7 @@ impl ClangIndex {
         let tu = {
             let units = self.units.lock().unwrap();
             match units.get(&item_path) {
-                Some(tu) => *tu,
+                Some(tu) => tu.raw,
                 None => return Ok(vec![]),
             }
         };
@@ -134,14 +137,14 @@ impl ClangIndex {
                 return Ok(vec![]);
             }
 
-            let start = item.selection_range.start;
+            let start = crate::source::clang_position(tu, file, item.selection_range.start);
             let loc = unsafe { clang_getLocation(tu, file, start.line + 1, start.character + 1) };
             let cursor = unsafe { clang_getCursor(tu, loc) };
             if unsafe { clang_Cursor_isNull(cursor) } != 0 {
                 return Ok(vec![]);
             }
 
-            let mut callees: HashMap<String, (CallHierarchyItem, Vec<Range>)> = HashMap::new();
+            let mut callees = CallSites::new();
 
             unsafe {
                 clang_visitChildren(
@@ -163,9 +166,27 @@ impl ClangIndex {
 // Visitor context and callbacks
 // ---------------------------------------------------------------------------
 
-struct IncomingCtx {
-    target_name: String,
-    results: *mut std::ffi::c_void,
+type CallSites = HashMap<(Uri, Position), (CallHierarchyItem, Vec<Range>)>;
+
+fn record_call(sites: &mut CallSites, item: CallHierarchyItem, range: Range) {
+    let key = (item.uri.clone(), item.selection_range.start);
+    let (_, ranges) = sites.entry(key).or_insert_with(|| (item, Vec::new()));
+    ranges.push(range);
+}
+
+struct IncomingCtx<'a> {
+    target: &'a CallHierarchyItem,
+    results: &'a mut CallSites,
+}
+
+fn matches_target(cursor: CXCursor, target: &CallHierarchyItem) -> bool {
+    if let Some(usr) = target.data.as_ref().and_then(|data| data.as_str()) {
+        return cx_string(unsafe { clang_getCursorUSR(cursor) }) == usr;
+    }
+    // A client may supply just the item location.
+    cursor_to_call_item(cursor).is_some_and(|item| {
+        item.uri == target.uri && item.selection_range == target.selection_range
+    })
 }
 
 extern "C" fn incoming_visitor(
@@ -173,28 +194,16 @@ extern "C" fn incoming_visitor(
     _parent: CXCursor,
     client_data: CXClientData,
 ) -> CXChildVisitResult {
-    let ctx = unsafe { &*(client_data as *const IncomingCtx) };
-    let results =
-        unsafe { &mut *(ctx.results as *mut HashMap<String, (CallHierarchyItem, Vec<Range>)>) };
-
+    let ctx = unsafe { &mut *client_data.cast::<IncomingCtx<'_>>() };
     let kind = unsafe { clang_getCursorKind(cursor) };
 
     // Check for message expressions and call expressions.
     if kind == CXCursor_ObjCMessageExpr || kind == CXCursor_CallExpr {
         let referenced = unsafe { clang_getCursorReferenced(cursor) };
-        if unsafe { clang_Cursor_isNull(referenced) } == 0 {
-            let ref_name = cursor_spelling(referenced);
-            if ref_name == ctx.target_name {
-                // Find the containing callable (the "from" side).
-                let container = find_enclosing_callable(cursor);
-                if let Some(from_item) = container.and_then(|c| cursor_to_call_item(c)) {
-                    let call_range = cursor_range(cursor);
-                    let key = format!("{}:{}", from_item.name, from_item.uri.as_str());
-                    results
-                        .entry(key)
-                        .and_modify(|(_, ranges)| ranges.push(call_range))
-                        .or_insert((from_item, vec![call_range]));
-                }
+        if unsafe { clang_Cursor_isNull(referenced) } == 0 && matches_target(referenced, ctx.target)
+        {
+            if let Some(caller) = find_enclosing_callable(cursor).and_then(cursor_to_call_item) {
+                record_call(ctx.results, caller, cursor_range(cursor));
             }
         }
     }
@@ -207,8 +216,7 @@ extern "C" fn outgoing_visitor(
     _parent: CXCursor,
     client_data: CXClientData,
 ) -> CXChildVisitResult {
-    let callees =
-        unsafe { &mut *(client_data as *mut HashMap<String, (CallHierarchyItem, Vec<Range>)>) };
+    let callees = unsafe { &mut *client_data.cast::<CallSites>() };
 
     let kind = unsafe { clang_getCursorKind(cursor) };
 
@@ -216,12 +224,7 @@ extern "C" fn outgoing_visitor(
         let referenced = unsafe { clang_getCursorReferenced(cursor) };
         if unsafe { clang_Cursor_isNull(referenced) } == 0 {
             if let Some(to_item) = cursor_to_call_item(referenced) {
-                let call_range = cursor_range(cursor);
-                let key = format!("{}:{}", to_item.name, to_item.uri.as_str());
-                callees
-                    .entry(key)
-                    .and_modify(|(_, ranges)| ranges.push(call_range))
-                    .or_insert((to_item, vec![call_range]));
+                record_call(callees, to_item, cursor_range(cursor));
             }
         }
     }
@@ -261,53 +264,16 @@ fn find_enclosing_callable(cursor: CXCursor) -> Option<CXCursor> {
     }
 }
 
-fn cursor_spelling(cursor: CXCursor) -> String {
-    let cx_str = unsafe { clang_getCursorSpelling(cursor) };
-    let s = unsafe { CStr::from_ptr(clang_getCString(cx_str)) }
-        .to_string_lossy()
-        .into_owned();
-    unsafe { clang_disposeString(cx_str) };
-    s
-}
-
 fn cursor_range(cursor: CXCursor) -> Range {
-    let extent = unsafe { clang_getCursorExtent(cursor) };
-    let start = unsafe { clang_getRangeStart(extent) };
-    let end = unsafe { clang_getRangeEnd(extent) };
-
-    let (mut start_line, mut start_col, mut end_line, mut end_col) = (0u32, 0u32, 0u32, 0u32);
     unsafe {
-        clang_getSpellingLocation(
-            start,
-            std::ptr::null_mut(),
-            &mut start_line,
-            &mut start_col,
-            std::ptr::null_mut(),
-        );
-        clang_getSpellingLocation(
-            end,
-            std::ptr::null_mut(),
-            &mut end_line,
-            &mut end_col,
-            std::ptr::null_mut(),
-        );
-    }
-
-    Range {
-        start: Position {
-            line: start_line.saturating_sub(1),
-            character: start_col.saturating_sub(1),
-        },
-        end: Position {
-            line: end_line.saturating_sub(1),
-            character: end_col.saturating_sub(1),
-        },
+        crate::source::range_location(clang_Cursor_getTranslationUnit(cursor), clang_getCursorExtent(cursor))
+            .map(|location| location.range).unwrap_or_default()
     }
 }
 
 #[allow(deprecated)]
 fn cursor_to_call_item(cursor: CXCursor) -> Option<CallHierarchyItem> {
-    let name = cursor_spelling(cursor);
+    let name = cx_string(unsafe { clang_getCursorSpelling(cursor) });
     if name.is_empty() {
         return None;
     }
@@ -321,43 +287,16 @@ fn cursor_to_call_item(cursor: CXCursor) -> Option<CallHierarchyItem> {
     };
 
     // Get the location.
-    let location = unsafe { clang_getCursorLocation(cursor) };
-    let mut file: CXFile = std::ptr::null_mut();
-    let mut line = 0u32;
-    let mut col = 0u32;
-    unsafe {
-        clang_getSpellingLocation(
-            location,
-            &mut file,
-            &mut line,
-            &mut col,
-            std::ptr::null_mut(),
-        );
-    }
-
-    if file.is_null() {
-        return None;
-    }
-
-    let file_name_cx = unsafe { clang_getFileName(file) };
-    let file_path = unsafe { CStr::from_ptr(clang_getCString(file_name_cx)) }
-        .to_string_lossy()
-        .into_owned();
-    unsafe { clang_disposeString(file_name_cx) };
-
-    let uri: Uri = format!("file://{file_path}").parse().ok()?;
+    let tu = unsafe { clang_Cursor_getTranslationUnit(cursor) };
+    let at = unsafe { clang_getCursorLocation(cursor) };
+    let name_range = unsafe { clang_Cursor_getSpellingNameRange(cursor, 0, 0) };
+    let name_location = crate::source::range_location(tu, name_range)
+        .or_else(|| crate::source::location(tu, at, at))?;
+    let uri = name_location.uri;
     let range = cursor_range(cursor);
-    let sel_range = Range {
-        start: Position {
-            line: line.saturating_sub(1),
-            character: col.saturating_sub(1),
-        },
-        end: Position {
-            line: line.saturating_sub(1),
-            character: col.saturating_sub(1) + name.len() as u32,
-        },
-    };
+    let sel_range = name_location.range;
 
+    let usr = cx_string(unsafe { clang_getCursorUSR(cursor) });
     Some(CallHierarchyItem {
         name,
         kind: symbol_kind,
@@ -366,7 +305,7 @@ fn cursor_to_call_item(cursor: CXCursor) -> Option<CallHierarchyItem> {
         uri,
         range,
         selection_range: sel_range,
-        data: None,
+        data: (!usr.is_empty()).then(|| usr.into()),
     })
 }
 
@@ -374,11 +313,7 @@ fn path_to_cstr(path: &Path) -> std::ffi::CString {
     std::ffi::CString::new(path.to_string_lossy().as_ref()).unwrap_or_default()
 }
 
-fn uri_to_path(uri: &Uri) -> Option<std::path::PathBuf> {
-    let s = uri.as_str();
-    let p = s.strip_prefix("file://")?;
-    Some(std::path::PathBuf::from(p))
-}
+
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -395,5 +330,75 @@ mod tests {
         assert!(is_callable_kind(CXCursor_FunctionDecl));
         assert!(!is_callable_kind(CXCursor_ObjCInterfaceDecl));
         assert!(!is_callable_kind(CXCursor_VarDecl));
+    }
+
+    #[test]
+    fn call_sites_and_callables_use_utf16_ranges_and_distinguish_method_owners() {
+        use crate::test_support::{span, write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = concat!(
+            "__attribute__((objc_root_class)) @interface Meter\n",
+            "/* 中文😀 */ - (int)read;\n",
+            "- (int)total;\n@end\n",
+            "@implementation Meter\n",
+            "- (int)read { return 1; }\n",
+            "/* 中文😀 */ - (int)total {\n",
+            "  /* 😀 */ int first = [self read];\n",
+            "  return first + [self read];\n}\n@end\n",
+            "__attribute__((objc_root_class)) @interface Other\n",
+            "- (int)read;\n@end\n",
+            "int both(Meter *a, Other *b) { return [a read] + [b read]; }\n",
+        );
+        let file = write(dir.path(), "中文 Calls.m", source);
+        let index = ClangIndex::new().unwrap();
+        index.parse_file(&file, &[]).unwrap();
+
+        let total_name = span(source, 6, "total");
+        let total = index
+            .call_hierarchy_prepare(&file, total_name.start)
+            .unwrap()
+            .unwrap();
+        assert_eq!(total.name, "total");
+        assert_eq!(total.kind, SymbolKind::METHOD);
+        assert_eq!(total.selection_range, total_name);
+        let calls = [
+            span(source, 7, "[self read]"),
+            span(source, 8, "[self read]"),
+        ];
+        let outgoing = index.call_hierarchy_outgoing(&total).unwrap();
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].to.selection_range, span(source, 1, "read"));
+        assert_eq!(outgoing[0].from_ranges, calls);
+        let both_name = span(source, 14, "both");
+        let both = index
+            .call_hierarchy_prepare(&file, both_name.start)
+            .unwrap()
+            .unwrap();
+        let mut both_calls = index.call_hierarchy_outgoing(&both).unwrap();
+        both_calls.sort_by_key(|call| call.to.selection_range.start);
+        assert_eq!(both_calls.len(), 2);
+        for (call, row, expression) in [
+            (&both_calls[0], 1, "[a read]"),
+            (&both_calls[1], 12, "[b read]"),
+        ] {
+            assert_eq!(call.to.selection_range, span(source, row, "read"));
+            assert_eq!(call.from_ranges, [span(source, 14, expression)]);
+        }
+
+        let mut definition = index
+            .call_hierarchy_prepare(&file, span(source, 5, "read").start)
+            .unwrap()
+            .unwrap();
+        definition.data = None;
+        for target in [&outgoing[0].to, &definition] {
+            let mut incoming = index.call_hierarchy_incoming(target).unwrap();
+            incoming.sort_by_key(|call| call.from.selection_range.start);
+            assert_eq!(incoming.len(), 2, "{incoming:?}");
+            assert_eq!(incoming[0].from.selection_range, total_name);
+            assert_eq!(incoming[0].from_ranges, calls);
+            assert_eq!(incoming[1].from.selection_range, both_name);
+            assert_eq!(incoming[1].from_ranges, [span(source, 14, "[a read]")]);
+        }
     }
 }

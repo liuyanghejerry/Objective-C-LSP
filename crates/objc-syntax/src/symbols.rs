@@ -14,6 +14,7 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use crate::parser::ParsedFile;
+use crate::text::{node_position, utf16_len};
 
 /// Extract a flat list of document symbols from the parsed file.
 ///
@@ -206,8 +207,8 @@ fn collect_symbols(node: Node<'_>, src: &[u8], out: &mut Vec<DocumentSymbol>) {
 fn class_symbol(node: Node<'_>, src: &[u8], kind: SymbolKind) -> Option<DocumentSymbol> {
     let name_node = first_identifier(node, src)?;
     let name = name_node.utf8_text(src).ok()?.to_owned();
-    let range = node_to_range(node);
-    let selection_range = node_to_range(name_node);
+    let range = node_to_range(node, src);
+    let selection_range = node_to_range(name_node, src);
 
     // Collect methods and properties as children.
     let children = collect_children_symbols(node, src);
@@ -233,8 +234,8 @@ fn class_symbol(node: Node<'_>, src: &[u8], kind: SymbolKind) -> Option<Document
 fn impl_symbol(node: Node<'_>, src: &[u8]) -> Option<DocumentSymbol> {
     let name_node = first_identifier(node, src)?;
     let name = name_node.utf8_text(src).ok()?.to_owned();
-    let range = node_to_range(node);
-    let selection_range = node_to_range(name_node);
+    let range = node_to_range(node, src);
+    let selection_range = node_to_range(name_node, src);
 
     let children = collect_children_symbols(node, src);
 
@@ -271,9 +272,9 @@ fn category_symbol(node: Node<'_>, src: &[u8]) -> Option<DocumentSymbol> {
         format!("{class_name} ({cat_name})")
     };
 
-    let range = node_to_range(node);
+    let range = node_to_range(node, src);
     let name_node = first_identifier(node, src)?;
-    let selection_range = node_to_range(name_node);
+    let selection_range = node_to_range(name_node, src);
 
     let children = collect_children_symbols(node, src);
 
@@ -298,8 +299,8 @@ fn category_symbol(node: Node<'_>, src: &[u8]) -> Option<DocumentSymbol> {
 fn protocol_symbol(node: Node<'_>, src: &[u8]) -> Option<DocumentSymbol> {
     let name_node = first_identifier(node, src)?;
     let name = name_node.utf8_text(src).ok()?.to_owned();
-    let range = node_to_range(node);
-    let selection_range = node_to_range(name_node);
+    let range = node_to_range(node, src);
+    let selection_range = node_to_range(name_node, src);
 
     let children = collect_children_symbols(node, src);
 
@@ -371,10 +372,10 @@ fn method_symbol(node: Node<'_>, src: &[u8], is_definition: bool) -> Option<Docu
         return None;
     }
 
-    let range = node_to_range(node);
+    let range = node_to_range(node, src);
     // Use the first identifier as the selection range.
     let sel_node = first_identifier(node, src).unwrap_or(node);
-    let selection_range = node_to_range(sel_node);
+    let selection_range = node_to_range(sel_node, src);
 
     let kind = SymbolKind::METHOD;
     let detail = if is_definition {
@@ -449,7 +450,7 @@ fn property_symbol(node: Node<'_>, src: &[u8]) -> Option<DocumentSymbol> {
     // Structure: @property property_attributes_declaration? struct_declaration
     // struct_declaration: type struct_declarator(identifier) ;
     let prop_name = find_property_name(node, src)?;
-    let range = node_to_range(node);
+    let range = node_to_range(node, src);
 
     #[allow(deprecated)]
     Some(DocumentSymbol {
@@ -545,19 +546,11 @@ impl<'a> Iterator for IdentifierIter<'a> {
     }
 }
 
-fn node_to_range(node: Node<'_>) -> Range {
-    let start = node.start_position();
-    let end = node.end_position();
-    Range {
-        start: Position {
-            line: start.row as u32,
-            character: start.column as u32,
-        },
-        end: Position {
-            line: end.row as u32,
-            character: end.column as u32,
-        },
-    }
+fn node_to_range(node: Node<'_>, src: &[u8]) -> Range {
+    Range::new(
+        node_position(src, node.start_position(), node.start_byte()),
+        node_position(src, node.end_position(), node.end_byte()),
+    )
 }
 
 
@@ -625,7 +618,7 @@ pub fn fallback_document_symbols(source: &str) -> Vec<DocumentSymbol> {
         let class_name = m.get(1).unwrap().as_str().to_owned();
         let cat_name = m.get(2).map(|c| c.as_str().to_owned());
         let name_match = m.get(1).unwrap();
-        let name_col = (name_match.start() - source[..full.start()].rfind('\n').map(|p| p + 1).unwrap_or(0)) as u32;
+        let name_col = utf16_len(source[..name_match.start()].rsplit('\n').next().unwrap_or_default());
         let display_name = match cat_name {
             Some(ref c) if !c.is_empty() => format!("{class_name} ({c})"),
             _ => class_name.clone(),
@@ -635,7 +628,7 @@ pub fn fallback_document_symbols(source: &str) -> Vec<DocumentSymbol> {
             kind: if cat_name.is_some() { SymbolKind::MODULE } else { SymbolKind::CLASS },
             line,
             name_col,
-            name_len: class_name.len() as u32,
+            name_len: utf16_len(&class_name),
         });
     }
 
@@ -645,7 +638,7 @@ pub fn fallback_document_symbols(source: &str) -> Vec<DocumentSymbol> {
         let class_name = m.get(1).unwrap().as_str().to_owned();
         let cat_name = m.get(2).map(|c| c.as_str().to_owned());
         let name_match = m.get(1).unwrap();
-        let name_col = (name_match.start() - source[..full.start()].rfind('\n').map(|p| p + 1).unwrap_or(0)) as u32;
+        let name_col = utf16_len(source[..name_match.start()].rsplit('\n').next().unwrap_or_default());
         let display_name = match cat_name {
             Some(ref c) if !c.is_empty() => format!("{class_name} ({c})"),
             _ => class_name.clone(),
@@ -655,7 +648,7 @@ pub fn fallback_document_symbols(source: &str) -> Vec<DocumentSymbol> {
             kind: SymbolKind::CLASS,
             line,
             name_col,
-            name_len: class_name.len() as u32,
+            name_len: utf16_len(&class_name),
         });
     }
 
@@ -664,13 +657,13 @@ pub fn fallback_document_symbols(source: &str) -> Vec<DocumentSymbol> {
         let line = source[..full.start()].matches('\n').count() as u32;
         let proto_name = m.get(1).unwrap().as_str().to_owned();
         let name_match = m.get(1).unwrap();
-        let name_col = (name_match.start() - source[..full.start()].rfind('\n').map(|p| p + 1).unwrap_or(0)) as u32;
+        let name_col = utf16_len(source[..name_match.start()].rsplit('\n').next().unwrap_or_default());
         starts.push(BlockStart {
             name: proto_name.clone(),
             kind: SymbolKind::INTERFACE,
             line,
             name_col,
-            name_len: proto_name.len() as u32,
+            name_len: utf16_len(&proto_name),
         });
     }
 
@@ -726,7 +719,7 @@ pub fn fallback_document_symbols(source: &str) -> Vec<DocumentSymbol> {
             }
 
             let line_text = lines.get(method_line as usize).unwrap_or(&"");
-            let end_col = line_text.len() as u32;
+            let end_col = utf16_len(&line_text);
 
             #[allow(deprecated)]
             children.push(DocumentSymbol {
@@ -757,7 +750,7 @@ pub fn fallback_document_symbols(source: &str) -> Vec<DocumentSymbol> {
 
             let prop_name = m.get(1).unwrap().as_str().to_owned();
             let line_text = lines.get(prop_line as usize).unwrap_or(&"");
-            let end_col = line_text.len() as u32;
+            let end_col = utf16_len(&line_text);
 
             #[allow(deprecated)]
             children.push(DocumentSymbol {
@@ -783,7 +776,7 @@ pub fn fallback_document_symbols(source: &str) -> Vec<DocumentSymbol> {
 
         let last_line = lines.len().saturating_sub(1) as u32;
         let end_line_clamped = block.end_line.min(last_line);
-        let end_col = lines.get(end_line_clamped as usize).map(|l| l.len() as u32).unwrap_or(0);
+        let end_col = lines.get(end_line_clamped as usize).map(|l| utf16_len(l)).unwrap_or(0);
 
         #[allow(deprecated)]
         symbols.push(DocumentSymbol {

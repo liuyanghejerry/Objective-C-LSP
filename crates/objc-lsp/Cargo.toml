@@ -9,6 +9,8 @@ name = "objc-lsp"
 path = "src/main.rs"
 
 [dependencies]
+crossbeam-channel = "0.5"
+walkdir = "2"
 objc-syntax       = { path = "../objc-syntax" }
 objc-semantic     = { path = "../objc-semantic" }
 objc-intelligence = { path = "../objc-intelligence" }
@@ -24,5 +26,5 @@ tracing-subscriber = { workspace = true }
 anyhow      = { workspace = true }
 serde       = { workspace = true }
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
+[dev-dependencies]
 tempfile = "=3.9.0"

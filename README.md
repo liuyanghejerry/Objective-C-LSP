@@ -81,8 +81,8 @@ objc-lsp uses a **dual-layer parsing architecture**: tree-sitter for fast, fault
 │                                │              │
 │  ┌─────────────────────────────▼───────────┐  │
 │  │  Project Layer                           │  │
-│  │  • .xcodeproj / pbxproj parser           │  │
-│  │  • compile_commands.json fallback        │  │
+│  │  • compile_commands.json                 │  │
+│  │  • .xcodeproj / pbxproj fallback         │  │
 │  │  • Apple SDK / iOS Simulator detection   │  │
 │  │  • CocoaPods header discovery            │  │
 │  │  • GNUstep include path detection        │  │
@@ -260,7 +260,7 @@ If left empty, the extension auto-discovers the binary from `$PATH` or the bundl
 | `objc-lsp.logLevel` | `string` | `"info"` | Server log verbosity (`error`, `warn`, `info`, `debug`) |
 | `objc-lsp.extraCompilerFlags` | `string[]` | `[]` | Extra flags passed to clang (e.g. `["-DDEBUG"]`) |
 | `objc-lsp.enableNullabilityChecks` | `boolean` | `true` | Report missing nullability annotations |
-| `objc-lsp.enableStaticAnalyzer` | `boolean` | `false` | Run `clang --analyze` on save |
+| `objc-lsp.enableStaticAnalyzer` | `boolean` | `false` | Run `clang --analyze` in the background on save (uses Xcode on macOS and the clang executable on PATH on Linux) |
 | `objc-lsp.enableCodeLens` | `boolean` | `true` | Show Code Lens annotations above methods |
 | `objc-lsp.enableDecorators` | `boolean` | `true` | Show inline decorators for retain cycles, etc. |
 | `objc-lsp.enableHoverExtensions` | `boolean` | `true` | Show extended hover info |

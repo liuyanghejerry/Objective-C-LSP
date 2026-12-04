@@ -11,7 +11,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use clang_sys::*;
-use lsp_types::{Location, Position, Range, Uri};
+use lsp_types::{Location, Position};
 
 use crate::crash_guard::with_crash_guard;
 use crate::index::ClangIndex;
@@ -25,7 +25,7 @@ impl ClangIndex {
         let tu = {
             let units = self.units.lock().unwrap();
             match units.get(path) {
-                Some(tu) => *tu,
+                Some(tu) => tu.raw,
                 None => return Ok(vec![]),
             }
         };
@@ -36,6 +36,7 @@ impl ClangIndex {
             if cx_file.is_null() {
                 return Ok(vec![]);
             }
+            let pos = crate::source::clang_position(tu, cx_file, pos);
             let loc = unsafe { clang_getLocation(tu, cx_file, pos.line + 1, pos.character + 1) };
             let cursor = unsafe { clang_getCursor(tu, loc) };
             if unsafe { clang_Cursor_isNull(cursor) } != 0 {
@@ -55,7 +56,7 @@ impl ClangIndex {
             match kind {
                 CXCursor_ObjCProtocolDecl => find_protocol_implementors(tu, target),
                 CXCursor_ObjCInstanceMethodDecl | CXCursor_ObjCClassMethodDecl => {
-                    find_method_definition(tu, target)
+                    find_method_definition(target)
                 }
                 _ => {
                     // For anything else, fall back to the canonical definition.
@@ -151,7 +152,7 @@ extern "C" fn check_protocol_ref(
 
 /// For a method *declaration* cursor, find the corresponding *definition*
 /// (i.e. the method body in a `@implementation`).
-fn find_method_definition(tu: CXTranslationUnit, decl_cursor: CXCursor) -> Result<Vec<Location>> {
+fn find_method_definition(decl_cursor: CXCursor) -> Result<Vec<Location>> {
     // clang_getCursorDefinition navigates from declaration → definition.
     let def = unsafe { clang_getCursorDefinition(decl_cursor) };
     if unsafe { clang_Cursor_isNull(def) } != 0 {
@@ -168,41 +169,10 @@ fn find_method_definition(tu: CXTranslationUnit, decl_cursor: CXCursor) -> Resul
 // ---------------------------------------------------------------------------
 
 fn cursor_to_location(cursor: CXCursor) -> Option<Location> {
-    let extent = unsafe { clang_getCursorExtent(cursor) };
-    let start = unsafe { clang_getRangeStart(extent) };
-
-    let mut file: CXFile = std::ptr::null_mut();
-    let mut line: u32 = 0;
-    let mut col: u32 = 0;
     unsafe {
-        clang_getSpellingLocation(start, &mut file, &mut line, &mut col, std::ptr::null_mut());
+        let start = clang_getRangeStart(clang_getCursorExtent(cursor));
+        crate::source::location(clang_Cursor_getTranslationUnit(cursor), start, start)
     }
-
-    if file.is_null() || line == 0 {
-        return None;
-    }
-
-    let cx_filename = unsafe { clang_getFileName(file) };
-    let filename = cx_string_owned(cx_filename);
-    if filename.is_empty() {
-        return None;
-    }
-
-    let uri: Uri = format!("file://{filename}").parse().ok()?;
-
-    Some(Location {
-        uri,
-        range: Range {
-            start: Position {
-                line: line.saturating_sub(1),
-                character: col.saturating_sub(1),
-            },
-            end: Position {
-                line: line.saturating_sub(1),
-                character: col.saturating_sub(1),
-            },
-        },
-    })
 }
 
 fn path_to_cstr(path: &Path) -> CString {
@@ -218,4 +188,31 @@ fn cx_string_owned(s: CXString) -> String {
     };
     unsafe { clang_disposeString(s) };
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::file_uri;
+    use crate::test_support::{span, write};
+
+    #[test]
+    fn method_implementation_uses_the_definition_location_after_a_unicode_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = concat!(
+            "__attribute__((objc_root_class)) @interface Meter\n",
+            "/* 中文😀 */ - (int)read;\n@end\n",
+            "@implementation Meter\n",
+            "/* 🍎 */ - (int)read { return 1; }\n@end\n",
+        );
+        let file = write(dir.path(), "读取 Meter.m", text);
+        let index = ClangIndex::new().unwrap();
+        index.parse_file(&file, &[]).unwrap();
+        let locations = index
+            .implementations_of(&file, span(text, 1, "read").start)
+            .unwrap();
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].uri, file_uri(&file).unwrap());
+        assert_eq!(locations[0].range.start, span(text, 4, "-").start);
+    }
 }

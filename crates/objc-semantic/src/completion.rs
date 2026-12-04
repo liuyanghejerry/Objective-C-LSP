@@ -20,65 +20,68 @@ impl ClangIndex {
         pos: Position,
         unsaved_content: Option<&str>,
     ) -> Result<Vec<CompletionItem>> {
-        let path_cstr =
-            CString::new(path.to_string_lossy().as_ref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let buffers: Vec<_> = unsaved_content
+            .into_iter()
+            .map(|text| (path, text))
+            .collect();
+        self.complete_with_buffers(path, pos, &buffers)
+    }
 
-        // Build unsaved files array.
-        let unsaved_content_owned: Option<String> = unsaved_content.map(|s| s.to_owned());
-
-        // Extract TU without holding the lock during clang calls.
-        let tu = {
-            let units = self.units.lock().unwrap();
-            match units.get(path) {
-                Some(&tu) => tu,
-                None => return Ok(Vec::new()),
-            }
+    pub fn complete_with_buffers(
+        &self,
+        path: &Path,
+        pos: Position,
+        buffers: &[(&Path, &str)],
+    ) -> Result<Vec<CompletionItem>> {
+        let path_cstr = CString::new(path.to_string_lossy().as_bytes())?;
+        let units = self.units.lock().unwrap();
+        let Some(unit) = units.get(path) else {
+            return Ok(Vec::new());
         };
-
-        with_crash_guard(move || {
-            // Clang lines/columns are 1-based.
-            let unsaved_buf;
-            let (unsaved_ptr, unsaved_len) = if let Some(ref content) = unsaved_content_owned {
-                unsaved_buf = CXUnsavedFile {
-                    Filename: path_cstr.as_ptr(),
-                    Contents: content.as_ptr() as *const std::ffi::c_char,
-                    Length: content.len() as u64,
+        let tu = unit.raw;
+        crate::index::with_unsaved(buffers, |unsaved_ptr, unsaved_len| {
+            with_crash_guard(|| {
+                // Code completion can receive a newer snapshot than the cached translation unit.
+                let pos = if let Some((_, source)) = buffers.iter().find(|(file, _)| *file == path)
+                {
+                    let line = source.lines().nth(pos.line as usize).unwrap_or_default();
+                    let byte = objc_syntax::text::byte_column(line.as_bytes(), pos.character);
+                    Position::new(pos.line, byte as u32)
+                } else {
+                    let file = unsafe { clang_getFile(tu, path_cstr.as_ptr()) };
+                    crate::source::clang_position(tu, file, pos)
                 };
-                (&unsaved_buf as *const _ as *mut _, 1u32)
-            } else {
-                (std::ptr::null_mut(), 0u32)
-            };
+                let results = unsafe {
+                    clang_codeCompleteAt(
+                        tu,
+                        path_cstr.as_ptr(),
+                        pos.line + 1,
+                        pos.character + 1,
+                        unsaved_ptr,
+                        unsaved_len,
+                        CXCodeComplete_IncludeCodePatterns | CXCodeComplete_IncludeBriefComments,
+                    )
+                };
 
-            let results = unsafe {
-                clang_codeCompleteAt(
-                    tu,
-                    path_cstr.as_ptr(),
-                    pos.line + 1,
-                    pos.character + 1,
-                    unsaved_ptr,
-                    unsaved_len,
-                    CXCodeComplete_IncludeCodePatterns | CXCodeComplete_IncludeBriefComments,
-                )
-            };
-
-            if results.is_null() {
-                return Ok(Vec::new());
-            }
-
-            let num = unsafe { (*results).NumResults };
-            let mut items = Vec::with_capacity(num as usize);
-
-            for i in 0..num {
-                let result = unsafe { &(*(*results).Results.add(i as usize)) };
-                if let Some(item) = cx_completion_to_lsp(result) {
-                    items.push(item);
+                if results.is_null() {
+                    return Ok(Vec::new());
                 }
-            }
 
-            unsafe { clang_disposeCodeCompleteResults(results) };
-            Ok(items)
+                let num = unsafe { (*results).NumResults };
+                let mut items = Vec::with_capacity(num as usize);
+
+                for i in 0..num {
+                    let result = unsafe { &(*(*results).Results.add(i as usize)) };
+                    if let Some(item) = cx_completion_to_lsp(result) {
+                        items.push(item);
+                    }
+                }
+
+                unsafe { clang_disposeCodeCompleteResults(results) };
+                Ok(items)
+            })
         })
-}
+    }
 }
 
 fn cx_completion_to_lsp(result: &CXCompletionResult) -> Option<CompletionItem> {
@@ -181,4 +184,51 @@ fn cx_str_to_owned(s: CXString) -> String {
     };
     unsafe { clang_disposeString(s) };
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{span, write};
+
+    #[test]
+    fn member_completion_uses_unsaved_header_and_utf16_position_in_the_supplied_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved_header = "typedef struct { int savedOnly; } Value;\n";
+        let live_header = "typedef struct { double liveOnly; } Value;\n";
+        let header = write(dir.path(), "Value.h", saved_header);
+        let saved = "#include \"Value.h\"\nvoid f(Value v) { v.; }\n";
+        let live = "#include \"Value.h\"\nvoid f(Value v) { /* 中文😀 */ v.; }\n";
+        let file = write(dir.path(), "Example.m", saved);
+        let index = ClangIndex::new().unwrap();
+        index.parse_file(&file, &[]).unwrap();
+
+        let saved_items = index
+            .completions_at(&file, span(saved, 1, "v.").end, None)
+            .unwrap();
+        assert!(saved_items.iter().any(|item| item.label == "savedOnly"));
+        let items = index
+            .complete_with_buffers(
+                &file,
+                span(live, 1, "v.").end,
+                &[(&file, live), (&header, live_header)],
+            )
+            .unwrap();
+        let field = items
+            .iter()
+            .find(|item| item.label == "liveOnly")
+            .expect("unsaved member completion");
+        assert_eq!(field.detail.as_deref(), Some("double"));
+        assert_eq!(field.insert_text.as_deref(), Some("liveOnly"));
+        assert!(!items.iter().any(|item| item.label == "savedOnly"));
+    }
+
+    #[test]
+    fn completion_before_parse_returns_no_items() {
+        let index = ClangIndex::new().unwrap();
+        assert!(index
+            .completions_at(Path::new("Unopened.m"), Position::new(0, 0), None)
+            .unwrap()
+            .is_empty());
+    }
 }

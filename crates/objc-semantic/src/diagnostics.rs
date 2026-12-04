@@ -1,168 +1,224 @@
-//! Clang diagnostics → LSP diagnostics conversion.
-//!
-//! Two diagnostic sources are supported:
-//!   - `objc-lsp` — normal compiler diagnostics from the cached TU.
-//!   - `clang-analyzer` — static analysis diagnostics re-parsed with `--analyze`.
-
-use std::ffi::CStr;
+//! Diagnostics from the live translation unit and the on-save Clang analyzer.
+use std::io::Cursor;
 use std::path::Path;
+use std::process::Command;
 
-use anyhow::Result;
+use anyhow::{anyhow, ensure, Result};
 use clang_sys::*;
-use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
+use lsp_types::{Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Position, Range};
+use plist::Value;
 
 use crate::crash_guard::with_crash_guard;
 use crate::index::ClangIndex;
+use crate::source::{cx_string, file_uri, location};
+
 impl ClangIndex {
-    /// Collect diagnostics for an already-parsed file.
-    ///
-    /// Returns an empty `Vec` if the file has not been parsed yet.
     pub fn diagnostics_for(&self, path: &Path) -> Result<Vec<Diagnostic>> {
-        let tu = {
-            let units = self.units.lock().unwrap();
-            match units.get(path) {
-                Some(tu) => *tu,
-                None => return Ok(Vec::new()),
-            }
+        let units = self.units.lock().unwrap();
+        let Some(unit) = units.get(path) else {
+            return Ok(Vec::new());
         };
-
+        let tu = unit.raw;
+        let uri = file_uri(path);
         with_crash_guard(|| {
-            let num = unsafe { clang_getNumDiagnostics(tu) };
-            let mut diags = Vec::with_capacity(num as usize);
-
-            for i in 0..num {
-                let cx_diag = unsafe { clang_getDiagnostic(tu, i) };
-                if let Some(d) = cx_diagnostic_to_lsp(cx_diag) {
-                    diags.push(d);
+            let mut result = Vec::new();
+            for i in 0..unsafe { clang_getNumDiagnostics(tu) } {
+                let diag = unsafe { clang_getDiagnostic(tu, i) };
+                let severity = match unsafe { clang_getDiagnosticSeverity(diag) } {
+                    CXDiagnostic_Note => Some(DiagnosticSeverity::HINT),
+                    CXDiagnostic_Warning => Some(DiagnosticSeverity::WARNING),
+                    CXDiagnostic_Error | CXDiagnostic_Fatal => Some(DiagnosticSeverity::ERROR),
+                    _ => None,
+                };
+                if let Some(severity) = severity {
+                    let at = unsafe { clang_getDiagnosticLocation(diag) };
+                    let message = cx_string(unsafe { clang_getDiagnosticSpelling(diag) });
+                    let mut diagnostic = Diagnostic {
+                        message,
+                        severity: Some(severity),
+                        source: Some("objc-lsp".into()),
+                        ..Default::default()
+                    };
+                    if let Some(loc) = location(tu, at, at) {
+                        if Some(&loc.uri) == uri.as_ref() {
+                            diagnostic.range = loc.range;
+                        } else {
+                            diagnostic.related_information =
+                                Some(vec![DiagnosticRelatedInformation {
+                                    location: loc,
+                                    message: diagnostic.message.clone(),
+                                }]);
+                        }
+                    }
+                    result.push(diagnostic);
                 }
-                unsafe { clang_disposeDiagnostic(cx_diag) };
+                unsafe { clang_disposeDiagnostic(diag) };
             }
-
-            Ok(diags)
+            Ok(result)
         })
     }
 
-    /// Run the Clang static analyzer on `path` and return analyzer diagnostics.
-    ///
-    /// This re-parses the file in a **temporary** TU with `--analyze` appended to
-    /// the compile flags, then harvests its diagnostics tagged with source
-    /// `"clang-analyzer"`.  The temporary TU is disposed immediately.
-    ///
-    /// Returns an empty `Vec` if parsing fails (e.g. file not on disk).
     pub fn analyzer_diagnostics_for(
         &self,
         path: &Path,
-        extra_args: &[String],
+        flags: &[String],
     ) -> Result<Vec<Diagnostic>> {
-        use std::ffi::CString;
+        analyze_saved_file(path, flags, &std::fs::read_to_string(path)?)
+    }
+}
 
-        let path_str = path.to_string_lossy().into_owned();
-        let argv_cstrings: Vec<CString> = {
-            let mut v: Vec<CString> = extra_args
-                .iter()
-                .filter_map(|a| CString::new(a.as_str()).ok())
-                .collect();
-            if let Ok(a) = CString::new("--analyze") {
-                v.push(a);
-            }
-            v
+/// Run the analyzer driver and read its structured findings. Ordinary compiler
+/// diagnostics have already been published by the live translation unit.
+pub fn analyze_saved_file(path: &Path, flags: &[String], text: &str) -> Result<Vec<Diagnostic>> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = Command::new("xcrun");
+        command.arg("clang");
+        command
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut command = Command::new("clang");
+    let output = command
+        .args(flags)
+        .args([
+            "--analyze",
+            "-Xanalyzer",
+            "-analyzer-output=plist",
+            "-o",
+            "-",
+        ])
+        .arg(path)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "clang --analyze failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    parse_analyzer_report(path, text, &output.stdout)
+}
+
+fn parse_analyzer_report(path: &Path, text: &str, xml: &[u8]) -> Result<Vec<Diagnostic>> {
+    let report = Value::from_reader_xml(Cursor::new(xml))?;
+    let report = report
+        .as_dictionary()
+        .ok_or_else(|| anyhow!("invalid analyzer report"))?;
+    let files = report
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("missing analyzer files"))?;
+    let findings = report
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("missing analyzer diagnostics"))?;
+    let lines: Vec<_> = text.lines().collect();
+    let mut result = Vec::new();
+    for finding in findings.iter().filter_map(Value::as_dictionary) {
+        let Some(at) = finding.get("location").and_then(Value::as_dictionary) else {
+            continue;
         };
-        let cx = self.cx;
-
-        with_crash_guard(move || {
-            let c_path = match CString::new(path_str.as_str()) {
-                Ok(p) => p,
-                Err(_) => return Ok(Vec::new()),
-            };
-            let argv_ptrs: Vec<*const std::ffi::c_char> = argv_cstrings.iter().map(|s| s.as_ptr()).collect();
-
-            // Parse into a temporary TU — don't cache it.
-            let flags = 0; // CXTranslationUnit_None
-            let tu = unsafe {
-                clang_parseTranslationUnit(
-                    cx,
-                    c_path.as_ptr(),
-                    argv_ptrs.as_ptr(),
-                    argv_ptrs.len() as i32,
-                    std::ptr::null_mut(),
-                    0,
-                    flags,
-                )
-            };
-            if tu.is_null() {
-                return Ok(Vec::new());
-            }
-
-            let num = unsafe { clang_getNumDiagnostics(tu) };
-            let mut diags = Vec::with_capacity(num as usize);
-            for i in 0..num {
-                let cx_diag = unsafe { clang_getDiagnostic(tu, i) };
-                if let Some(mut d) = cx_diagnostic_to_lsp(cx_diag) {
-                    d.source = Some("clang-analyzer".to_owned());
-                    diags.push(d);
-                }
-                unsafe { clang_disposeDiagnostic(cx_diag) };
-            }
-
-            unsafe { clang_disposeTranslationUnit(tu) };
-            Ok(diags)
-        })
-}
-}
-
-fn cx_diagnostic_to_lsp(cx: CXDiagnostic) -> Option<Diagnostic> {
-    let severity = match unsafe { clang_getDiagnosticSeverity(cx) } {
-        CXDiagnostic_Note => DiagnosticSeverity::HINT,
-        CXDiagnostic_Warning => DiagnosticSeverity::WARNING,
-        CXDiagnostic_Error | CXDiagnostic_Fatal => DiagnosticSeverity::ERROR,
-        _ => return None, // CXDiagnostic_Ignored
-    };
-
-    let loc = unsafe { clang_getDiagnosticLocation(cx) };
-    let range = location_to_range(loc);
-
-    let cx_msg = unsafe { clang_getDiagnosticSpelling(cx) };
-    let message = cx_string_to_owned(cx_msg);
-
-    Some(Diagnostic {
-        range,
-        severity: Some(severity),
-        message,
-        source: Some("objc-lsp".to_owned()),
-        ..Default::default()
-    })
-}
-
-fn location_to_range(loc: CXSourceLocation) -> Range {
-    let mut line: u32 = 0;
-    let mut col: u32 = 0;
-    unsafe {
-        clang_getSpellingLocation(
-            loc,
-            std::ptr::null_mut(),
-            &mut line,
-            &mut col,
-            std::ptr::null_mut(),
+        let number = |name| {
+            at.get(name)
+                .and_then(Value::as_unsigned_integer)
+                .and_then(|n| usize::try_from(n).ok())
+        };
+        let Some(name) = number("file")
+            .and_then(|n| files.get(n))
+            .and_then(Value::as_string)
+        else {
+            continue;
+        };
+        if Path::new(name) != path {
+            continue;
+        }
+        let (Some(line), Some(col), Some(message)) = (
+            number("line"),
+            number("col"),
+            finding.get("description").and_then(Value::as_string),
+        ) else {
+            continue;
+        };
+        let row = line.saturating_sub(1);
+        let Some(text) = lines.get(row) else { continue };
+        let pos = Position::new(
+            row as u32,
+            objc_syntax::text::utf16_column(text.as_bytes(), col.saturating_sub(1)),
         );
+        result.push(Diagnostic {
+            range: Range::new(pos, pos),
+            severity: Some(DiagnosticSeverity::WARNING),
+            message: message.to_owned(),
+            source: Some("clang-analyzer".into()),
+            ..Default::default()
+        });
     }
-    // LSP positions are 0-based; clang is 1-based.
-    let pos = Position {
-        line: line.saturating_sub(1),
-        character: col.saturating_sub(1),
-    };
-    Range {
-        start: pos,
-        end: pos,
-    }
+    Ok(result)
 }
 
-fn cx_string_to_owned(s: CXString) -> String {
-    let ptr = unsafe { clang_getCString(s) };
-    let result = if ptr.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
-    };
-    unsafe { clang_disposeString(s) };
-    result
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{span, write};
+
+    #[test]
+    fn attributes_unsaved_header_errors_and_discards_diagnostics_after_a_reparse() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = write(dir.path(), "Value.h", "#define VALUE 1\n");
+        let source = "#include \"Value.h\"\nint f(void) { return VALUE; }\n";
+        let file = write(dir.path(), "Source.m", source);
+        let index = ClangIndex::new().unwrap();
+        let live_header = "/* 中文😀 */ static const int value = unknown;\n#define VALUE value\n";
+        index
+            .update_file(&file, &[], &[(&header, live_header)])
+            .unwrap();
+        let diagnostics = index.diagnostics_for(&file).unwrap();
+        let error = diagnostics
+            .iter()
+            .find(|d| d.message.contains("unknown"))
+            .unwrap();
+        assert_eq!(error.severity, Some(DiagnosticSeverity::ERROR));
+        let related = &error.related_information.as_ref().unwrap()[0];
+        assert_eq!(related.location.uri, file_uri(&header).unwrap());
+        assert_eq!(
+            related.location.range.start,
+            span(live_header, 0, "unknown").start
+        );
+        assert_eq!(index.dependents(&header), [file.clone()]);
+
+        index.update_file(&file, &[], &[]).unwrap();
+        assert!(index.diagnostics_for(&file).unwrap().is_empty());
+        let changed = source.replace("VALUE", "TARGET_VALUE");
+        index
+            .update_file(&file, &["-DTARGET_VALUE=7".into()], &[(&file, &changed)])
+            .unwrap();
+        assert!(index.diagnostics_for(&file).unwrap().is_empty());
+        index.dispose_file(&file);
+        assert!(index.dependents(&header).is_empty());
+    }
+
+    #[test]
+    fn analyzer_plist_keeps_findings_for_the_saved_file_and_maps_byte_columns() {
+        let path = Path::new("/project/Source.m");
+        let text = "int n;\r\n/* 中文😀 */  value = 2;\n";
+        let byte_col = text.lines().nth(1).unwrap().find("value").unwrap() + 1;
+        let finding = |file, line| {
+            format!(
+                "<dict><key>description</key><string>Dead store</string><key>location</key><dict>
+             <key>file</key><integer>{file}</integer><key>line</key><integer>{line}</integer>
+             <key>col</key><integer>{byte_col}</integer></dict></dict>"
+            )
+        };
+        let report = format!("<plist version=\"1.0\"><dict>
+            <key>files</key><array><string>/project/Source.m</string><string>/project/Header.h</string></array>
+            <key>diagnostics</key><array>{}{}{}{}<dict/></array></dict></plist>",
+            finding(0, 2), finding(1, 2), finding(99, 2), finding(0, 99));
+        let diagnostics = parse_analyzer_report(path, text, report.as_bytes()).unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        let finding = &diagnostics[0];
+        let pos = span(text, 1, "value").start;
+        assert_eq!(finding.range, Range::new(pos, pos));
+        assert_eq!(finding.source.as_deref(), Some("clang-analyzer"));
+        assert_eq!(finding.severity, Some(DiagnosticSeverity::WARNING));
+        assert_eq!(finding.message, "Dead store");
+        assert!(parse_analyzer_report(path, text, b"<plist><dict/></plist>").is_err());
+    }
 }

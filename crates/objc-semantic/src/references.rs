@@ -4,12 +4,12 @@
 //! symbol under the cursor within a single translation unit's primary file.
 //! For cross-file references the caller should iterate over all open TUs.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::path::Path;
 
 use anyhow::Result;
 use clang_sys::*;
-use lsp_types::{Location, Position, Range, Uri};
+use lsp_types::{Location, Position};
 
 use crate::crash_guard::with_crash_guard;
 use crate::index::ClangIndex;
@@ -28,7 +28,7 @@ impl ClangIndex {
         let tu = {
             let units = self.units.lock().unwrap();
             match units.get(path) {
-                Some(tu) => *tu,
+                Some(tu) => tu.raw,
                 None => return Ok(Vec::new()),
             }
         };
@@ -40,6 +40,7 @@ impl ClangIndex {
             if cx_file.is_null() {
                 return Ok(Vec::new());
             }
+            let pos = crate::source::clang_position(tu, cx_file, pos);
             let source_loc = unsafe { clang_getLocation(tu, cx_file, pos.line + 1, pos.character + 1) };
             let cursor = unsafe { clang_getCursor(tu, source_loc) };
             if unsafe { clang_Cursor_isNull(cursor) } != 0 {
@@ -65,38 +66,20 @@ impl ClangIndex {
 
             if !include_declaration {
                 // Remove the declaration itself (the first hit is usually the decl).
-                locations.retain(|loc| {
-                    // The declaration location matches the target cursor's extent start.
-                    let extent = unsafe { clang_getCursorExtent(target) };
-                    let start = unsafe { clang_getRangeStart(extent) };
-                    let mut decl_line: u32 = 0;
-                    let mut decl_col: u32 = 0;
-                    unsafe {
-                        clang_getSpellingLocation(
-                            start,
-                            std::ptr::null_mut(),
-                            &mut decl_line,
-                            &mut decl_col,
-                            std::ptr::null_mut(),
-                        )
-                    };
-                    let decl_pos = Position {
-                        line: decl_line.saturating_sub(1),
-                        character: decl_col.saturating_sub(1),
-                    };
-                    loc.range.start != decl_pos
-                });
+                let decl = unsafe { clang_getCursorLocation(target) };
+                if let Some(decl) = crate::source::location(tu, decl, decl) {
+                    locations.retain(|loc| loc.uri != decl.uri || loc.range.start != decl.range.start);
+                }
             }
 
             Ok(locations)
         })
+    }
 }
 
 // ---------------------------------------------------------------------------
 // libclang visitor callback
 // ---------------------------------------------------------------------------
-
-}
 
 extern "C" fn visit_reference(
     context: *mut ::std::os::raw::c_void,
@@ -105,67 +88,10 @@ extern "C" fn visit_reference(
 ) -> CXVisitorResult {
     let locations = unsafe { &mut *(context as *mut Vec<Location>) };
 
-    let start = unsafe { clang_getRangeStart(range) };
-    let end = unsafe { clang_getRangeEnd(range) };
-
-    let mut file: CXFile = std::ptr::null_mut();
-    let mut start_line: u32 = 0;
-    let mut start_col: u32 = 0;
-    unsafe {
-        clang_getSpellingLocation(
-            start,
-            &mut file,
-            &mut start_line,
-            &mut start_col,
-            std::ptr::null_mut(),
-        );
+    let tu = unsafe { clang_Cursor_getTranslationUnit(cursor) };
+    if let Some(location) = crate::source::range_location(tu, range) {
+        locations.push(location);
     }
-
-    if file.is_null() || start_line == 0 {
-        return CXVisit_Continue;
-    }
-
-    let mut end_line: u32 = start_line;
-    let mut end_col: u32 = start_col;
-    unsafe {
-        clang_getSpellingLocation(
-            end,
-            std::ptr::null_mut(),
-            &mut end_line,
-            &mut end_col,
-            std::ptr::null_mut(),
-        );
-    }
-
-    let cx_filename = unsafe { clang_getFileName(file) };
-    let filename = cx_str_to_owned(cx_filename);
-    if filename.is_empty() {
-        return CXVisit_Continue;
-    }
-
-    let uri: Uri = match format!("file://{filename}").parse() {
-        Ok(u) => u,
-        Err(_) => return CXVisit_Continue,
-    };
-
-    // Suppress the unused variable warning — the cursor is part of the API
-    // signature but we only use the range here.
-    let _ = cursor;
-
-    locations.push(Location {
-        uri,
-        range: Range {
-            start: Position {
-                line: start_line.saturating_sub(1),
-                character: start_col.saturating_sub(1),
-            },
-            end: Position {
-                line: end_line.saturating_sub(1),
-                character: end_col.saturating_sub(1),
-            },
-        },
-    });
-
     CXVisit_Continue
 }
 
@@ -177,13 +103,37 @@ fn path_to_cstr(path: &Path) -> CString {
     CString::new(path.to_string_lossy().as_ref()).expect("path must not contain null bytes")
 }
 
-fn cx_str_to_owned(s: CXString) -> String {
-    let ptr = unsafe { clang_getCString(s) };
-    let result = if ptr.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
-    };
-    unsafe { clang_disposeString(s) };
-    result
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{span, write};
+    use lsp_types::GotoDefinitionResponse;
+
+    #[test]
+    fn definition_and_references_preserve_unsaved_unicode_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write(dir.path(), "局部.m", "int saved;\n");
+        let text = "/* 中文😀 */ static int value(void) { return 1; }\nint f(void) { /* 🍎 */ return value(); }\n";
+        let index = ClangIndex::new().unwrap();
+        index.update_file(&file, &[], &[(&file, text)]).unwrap();
+        let decl = span(text, 0, "value");
+        let call = span(text, 1, "value");
+        for destination in [
+            index.definition_at(&file, call.start),
+            index.declaration_at(&file, call.start),
+        ] {
+            let Some(GotoDefinitionResponse::Scalar(loc)) = destination.unwrap() else {
+                panic!("expected a location");
+            };
+            assert_eq!(loc.uri, crate::source::file_uri(&file).unwrap());
+            assert_eq!(loc.range.start, decl.start);
+        }
+        let refs = index.references_at(&file, call.start, false).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].range, call);
+        assert_eq!(
+            index.references_at(&file, call.start, true).unwrap().len(),
+            2
+        );
+    }
 }
