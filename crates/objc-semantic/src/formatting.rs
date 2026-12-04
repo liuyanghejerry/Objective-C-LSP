@@ -23,30 +23,17 @@ use lsp_types::{Position, Range, TextEdit};
 /// Returns a single whole-document replacement `TextEdit` if the formatted
 /// output differs from the input, or an empty vec if nothing changed.
 pub fn format_document(path: &Path, source: &str) -> Result<Vec<TextEdit>> {
-    let formatted = run_clang_format(path, source)?;
+    Ok(format_edits(source, run_clang_format(path, source)?))
+}
 
-    // No change → no edits.
+fn format_edits(source: &str, formatted: String) -> Vec<TextEdit> {
     if formatted == source {
-        return Ok(vec![]);
+        return Vec::new();
     }
-
-    // Compute the full-document range of the original text.
     let last_line = source.bytes().filter(|&b| b == b'\n').count() as u32;
     let last_char = objc_syntax::text::utf16_len(source.rsplit('\n').next().unwrap_or_default());
-
-    Ok(vec![TextEdit {
-        range: Range {
-            start: Position {
-                line: 0,
-                character: 0,
-            },
-            end: Position {
-                line: last_line,
-                character: last_char,
-            },
-        },
-        new_text: formatted,
-    }])
+    let range = Range::new(Position::default(), Position::new(last_line, last_char));
+    vec![TextEdit::new(range, formatted)]
 }
 
 /// Invoke `clang-format` as a subprocess, feeding `source` via stdin.
@@ -187,6 +174,25 @@ mod tests {
             Err(e) => {
                 eprintln!("Skipping test_format_bad_indent: {e}");
             }
+        }
+    }
+
+    #[test]
+    fn replacement_uses_the_original_utf16_end_and_preserves_no_op_edits() {
+        for (source, end) in [
+            ("int x;\n// 中文😀", Position::new(1, 7)),
+            ("int x;\r\n// 中文😀\r\n", Position::new(2, 0)),
+            ("", Position::new(0, 0)),
+        ] {
+            let formatted = "int x;\n";
+            assert_eq!(
+                format_edits(source, formatted.into()),
+                [TextEdit::new(
+                    Range::new(Position::default(), end),
+                    formatted.into()
+                )]
+            );
+            assert!(format_edits(source, source.into()).is_empty());
         }
     }
 }

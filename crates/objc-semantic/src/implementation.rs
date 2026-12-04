@@ -189,3 +189,30 @@ fn cx_string_owned(s: CXString) -> String {
     unsafe { clang_disposeString(s) };
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::file_uri;
+    use crate::test_support::{span, write};
+
+    #[test]
+    fn method_implementation_uses_the_definition_location_after_a_unicode_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = concat!(
+            "__attribute__((objc_root_class)) @interface Meter\n",
+            "/* 中文😀 */ - (int)read;\n@end\n",
+            "@implementation Meter\n",
+            "/* 🍎 */ - (int)read { return 1; }\n@end\n",
+        );
+        let file = write(dir.path(), "读取 Meter.m", text);
+        let index = ClangIndex::new().unwrap();
+        index.parse_file(&file, &[]).unwrap();
+        let locations = index
+            .implementations_of(&file, span(text, 1, "read").start)
+            .unwrap();
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].uri, file_uri(&file).unwrap());
+        assert_eq!(locations[0].range.start, span(text, 4, "-").start);
+    }
+}

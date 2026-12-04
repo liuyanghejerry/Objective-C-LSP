@@ -102,3 +102,38 @@ extern "C" fn visit_reference(
 fn path_to_cstr(path: &Path) -> CString {
     CString::new(path.to_string_lossy().as_ref()).expect("path must not contain null bytes")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{span, write};
+    use lsp_types::GotoDefinitionResponse;
+
+    #[test]
+    fn definition_and_references_preserve_unsaved_unicode_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write(dir.path(), "局部.m", "int saved;\n");
+        let text = "/* 中文😀 */ static int value(void) { return 1; }\nint f(void) { /* 🍎 */ return value(); }\n";
+        let index = ClangIndex::new().unwrap();
+        index.update_file(&file, &[], &[(&file, text)]).unwrap();
+        let decl = span(text, 0, "value");
+        let call = span(text, 1, "value");
+        for destination in [
+            index.definition_at(&file, call.start),
+            index.declaration_at(&file, call.start),
+        ] {
+            let Some(GotoDefinitionResponse::Scalar(loc)) = destination.unwrap() else {
+                panic!("expected a location");
+            };
+            assert_eq!(loc.uri, crate::source::file_uri(&file).unwrap());
+            assert_eq!(loc.range.start, decl.start);
+        }
+        let refs = index.references_at(&file, call.start, false).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].range, call);
+        assert_eq!(
+            index.references_at(&file, call.start, true).unwrap().len(),
+            2
+        );
+    }
+}

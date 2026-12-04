@@ -381,4 +381,57 @@ mod tests {
         assert!(!is_type_kind(CXCursor_FunctionDecl));
         assert!(!is_type_kind(CXCursor_VarDecl));
     }
+
+    #[test]
+    fn resolves_direct_superclasses_and_protocols_at_utf16_positions() {
+        use crate::test_support::{span, write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = concat!(
+            "/* 中文😀 */ @protocol Printable\n@end\n",
+            "@protocol Detailed <Printable>\n@end\n",
+            "__attribute__((objc_root_class)) @interface Base\n@end\n",
+            "/* 中文😀 */ @interface Child : Base <Printable>\n@end\n",
+            "@interface Grandchild : Child\n@end\n",
+            "int unrelated;\n",
+        );
+        let file = write(dir.path(), "中文 Types.m", source);
+        let index = ClangIndex::new().unwrap();
+        index.parse_file(&file, &[]).unwrap();
+        let name = span(source, 6, "Child");
+        let child = index
+            .type_hierarchy_prepare(&file, name.start)
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.selection_range, name);
+        assert_eq!(child.kind, SymbolKind::CLASS);
+        let mut parents = index.type_hierarchy_supertypes(&child).unwrap();
+        parents.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(parents.len(), 2);
+        let base = &parents[0];
+        let printable = &parents[1];
+        assert_eq!(
+            (&*base.name, base.selection_range),
+            ("Base", span(source, 4, "Base"))
+        );
+        assert_eq!(printable.selection_range, span(source, 0, "Printable"));
+        assert_eq!(printable.kind, SymbolKind::INTERFACE);
+        let subtypes = |item: &TypeHierarchyItem| {
+            let mut names: Vec<_> = index
+                .type_hierarchy_subtypes(item)
+                .unwrap()
+                .into_iter()
+                .map(|sub| sub.name)
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(subtypes(base), ["Child"]);
+        assert_eq!(subtypes(printable), ["Child", "Detailed"]);
+        assert_eq!(subtypes(&child), ["Grandchild"]);
+        assert!(index
+            .type_hierarchy_prepare(&file, span(source, 10, "unrelated").start)
+            .unwrap()
+            .is_none());
+    }
 }

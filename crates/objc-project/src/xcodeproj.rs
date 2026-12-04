@@ -307,3 +307,85 @@ impl FlagResolver for XcodeProject {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_configuration_and_per_file_flags_for_explicit_and_synchronized_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let bundle = root.join("App.xcodeproj");
+        let synced = root.join("Sources/Generated");
+        std::fs::create_dir_all(&synced).unwrap();
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::write(bundle.join("project.pbxproj"), r#"{
+            rootObject = PROJECT;
+            objects = {
+                PROJECT = { mainGroup = ROOT; targets = (APP); buildConfigurationList = PC; };
+                ROOT = { children = (SOURCES); };
+                SOURCES = { path = Sources; sourceTree = SOURCE_ROOT; children = (MAIN, GENERATED); };
+                MAIN = { path = Main.mm; };
+                GENERATED = { isa = PBXFileSystemSynchronizedRootGroup; path = Generated; };
+                APP = { buildConfigurationList = TC; buildPhases = (BUILD); fileSystemSynchronizedGroups = (GENERATED); };
+                BUILD = { isa = PBXSourcesBuildPhase; files = (BM); };
+                BM = { fileRef = MAIN; settings = { COMPILER_FLAGS = "-DFILE=1"; }; };
+                PC = { buildConfigurations = (PR, PD); defaultConfigurationName = Release; };
+                PR = { name = Release; buildSettings = { GCC_PREPROCESSOR_DEFINITIONS = RELEASE; }; };
+                PD = { name = Debug; buildSettings = {
+                    GCC_PREPROCESSOR_DEFINITIONS = DEBUG;
+                    INCLUDE_ROOT = "$(SRCROOT)/Includes";
+                    HEADER_SEARCH_PATHS = ("$(INCLUDE_ROOT)/Public Headers");
+                }; };
+                TC = { buildConfigurations = (DEV, SHIPPING); defaultConfigurationName = Shipping; };
+                DEV = { name = Dev; buildSettings = { GCC_PREPROCESSOR_DEFINITIONS = DEV; }; };
+                SHIPPING = { name = Shipping; buildSettings = {
+                    GCC_PREPROCESSOR_DEFINITIONS = ("$(inherited)", SHIPPING);
+                    OTHER_CPLUSPLUSFLAGS = "-std=c++17";
+                    CLANG_ENABLE_OBJC_ARC = YES;
+                }; };
+            };
+        }"#).unwrap();
+        let project = XcodeProject::find_and_load(&synced).unwrap();
+        let expected = vec![
+            "-D".to_owned(),
+            "DEBUG".into(),
+            "-D".into(),
+            "SHIPPING".into(),
+            "-I".into(),
+            root.join("Includes/Public Headers")
+                .to_str()
+                .unwrap()
+                .into(),
+            "-fobjc-arc".into(),
+        ];
+        let get_flags = |path: &Path| {
+            let flags = project.flags_for(path).expect("target membership");
+            assert_eq!(flags.working_dir, root);
+            flags.args
+        };
+        assert_eq!(get_flags(&synced.join("Future.m")), expected);
+        let mut cxx = expected;
+        cxx.push("-std=c++17".into());
+        assert_eq!(get_flags(&synced.join("Future.mm")), cxx);
+        cxx.push("-DFILE=1".into());
+        assert_eq!(get_flags(&root.join("Sources/Main.mm")), cxx);
+        assert!(project
+            .flags_for(&root.join("Sources/GeneratedElsewhere.m"))
+            .is_none());
+    }
+
+    #[test]
+    fn preserves_unknown_and_cyclic_variables_while_expanding_other_paths() {
+        let vars = Settings::from([
+            ("A".into(), vec!["$(B)".into()]),
+            ("B".into(), vec!["$(A)".into()]),
+            ("ROOT".into(), vec!["Project Files".into()]),
+        ]);
+        assert_eq!(
+            expand("$(A)/${ROOT}/$(MISSING)/$literal", &vars),
+            "$(A)/Project Files/$(MISSING)/$literal"
+        );
+    }
+}

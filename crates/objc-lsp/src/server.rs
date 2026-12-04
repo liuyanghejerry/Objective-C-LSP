@@ -1045,3 +1045,120 @@ pub fn run(connection: Connection) -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn session(root: &Path) -> (Server, Connection, Uri) {
+        let (connection, client) = Connection::memory();
+        let root = root.canonicalize().unwrap();
+        let uri = file_uri(&root.join("Document.m")).unwrap();
+        let server = Server::new(connection, Some(root), InitOptions::default()).unwrap();
+        (server, client, uri)
+    }
+
+    fn published(client: &Connection) -> PublishDiagnosticsParams {
+        let Message::Notification(note) =
+            client.receiver.try_recv().expect("published diagnostics")
+        else {
+            panic!("expected a notification");
+        };
+        assert_eq!(note.method, PublishDiagnostics::METHOD);
+        serde_json::from_value(note.params).unwrap()
+    }
+
+    #[test]
+    fn stale_changes_cannot_replace_the_live_buffer_and_save_text_keeps_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut server, client, uri) = session(dir.path());
+        server
+            .set_document(uri.clone(), 5, "int f(void) { return unknown; }".into())
+            .unwrap();
+        assert!(published(&client)
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("unknown")));
+        for version in [4, 5] {
+            server.on_did_change(Notification::new(DidChangeTextDocument::METHOD.into(), json!({
+                "textDocument":{"uri":uri,"version":version}, "contentChanges":[{"text":"int earlier;"}]
+            }))).unwrap();
+        }
+        assert!(client.receiver.try_recv().is_err());
+        assert_eq!(server.documents[&uri].version, 5);
+        assert!(server.documents[&uri].parsed.source.contains("unknown"));
+
+        server
+            .on_did_save(Notification::new(
+                DidSaveTextDocument::METHOD.into(),
+                json!({"textDocument":{"uri":uri},"text":"int saved;"}),
+            ))
+            .unwrap();
+        let saved = published(&client);
+        assert_eq!(saved.version, Some(5));
+        assert_eq!(server.documents[&uri].parsed.source, "int saved;");
+        assert!(saved.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn reopening_the_same_version_invalidates_an_earlier_analyzer_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut server, client, uri) = session(dir.path());
+        let (jobs, queue) = crossbeam_channel::unbounded();
+        server.analyzer = Some(Analyzer {
+            jobs,
+            reports: crossbeam_channel::never(),
+        });
+        let save = || {
+            Notification::new(
+                DidSaveTextDocument::METHOD.into(),
+                json!({"textDocument":{"uri":uri}}),
+            )
+        };
+        let report = |job: Job, message: &str| Report {
+            uri: job.uri,
+            ticket: job.ticket,
+            diagnostics: vec![Diagnostic::new_simple(Default::default(), message.into())],
+        };
+        server
+            .set_document(uri.clone(), 1, "int first;".into())
+            .unwrap();
+        published(&client);
+        server.on_did_save(save()).unwrap();
+        published(&client);
+        let older = queue.try_recv().unwrap();
+        server
+            .on_did_close(Notification::new(
+                DidCloseTextDocument::METHOD.into(),
+                json!({"textDocument":{"uri":uri}}),
+            ))
+            .unwrap();
+        assert!(published(&client).diagnostics.is_empty());
+
+        server
+            .set_document(uri.clone(), 1, "int f(void) { return missing; }".into())
+            .unwrap();
+        let reopened = published(&client);
+        assert!(reopened
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("missing")));
+        server.on_did_save(save()).unwrap();
+        published(&client);
+        server
+            .analyzer_report(report(older, "old analysis"))
+            .unwrap();
+        assert!(client.receiver.try_recv().is_err());
+        server
+            .analyzer_report(report(queue.try_recv().unwrap(), "new analysis"))
+            .unwrap();
+        let merged = published(&client);
+        assert_eq!(merged.version, Some(1));
+        assert_eq!(
+            &merged.diagnostics[..reopened.diagnostics.len()],
+            reopened.diagnostics
+        );
+        assert_eq!(merged.diagnostics.last().unwrap().message, "new analysis");
+    }
+}

@@ -33,3 +33,36 @@ pub(crate) fn node_position(source: &[u8], point: Point, offset: usize) -> Posit
         utf16_column(&source[start..offset], point.column),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_scalar_boundaries_and_clamps_partial_characters() {
+        let text = "A中😀e\u{301}";
+        let line = text.as_bytes();
+        for (byte, units) in [(0, 0), (1, 1), (4, 2), (8, 4), (9, 5), (11, 6)] {
+            assert_eq!(utf16_column(line, byte), units);
+            assert_eq!(byte_column(line, units), byte);
+        }
+        assert_eq!(utf16_len(text), 6);
+        for byte in 5..8 {
+            assert_eq!(utf16_column(line, byte), 2);
+        }
+        assert_eq!(byte_column(line, 3), 4); // Inside the emoji's surrogate pair.
+        assert_eq!(utf16_column(line, usize::MAX), 6);
+        assert_eq!(byte_column(line, u32::MAX), line.len());
+        assert_eq!(byte_column(b"", 1), 0);
+    }
+
+    #[test]
+    fn tree_sitter_columns_restart_after_crlf() {
+        let source = "中😀\r\n🍎abc";
+        let offset = source.find("abc").unwrap();
+        assert_eq!(
+            node_position(source.as_bytes(), Point::new(1, "🍎".len()), offset),
+            Position::new(1, 2)
+        );
+    }
+}

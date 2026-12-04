@@ -94,7 +94,11 @@ pub fn analyze_saved_file(path: &Path, flags: &[String], text: &str) -> Result<V
         "clang --analyze failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report = Value::from_reader_xml(Cursor::new(output.stdout))?;
+    parse_analyzer_report(path, text, &output.stdout)
+}
+
+fn parse_analyzer_report(path: &Path, text: &str, xml: &[u8]) -> Result<Vec<Diagnostic>> {
+    let report = Value::from_reader_xml(Cursor::new(xml))?;
     let report = report
         .as_dictionary()
         .ok_or_else(|| anyhow!("invalid analyzer report"))?;
@@ -148,4 +152,73 @@ pub fn analyze_saved_file(path: &Path, flags: &[String], text: &str) -> Result<V
         });
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{span, write};
+
+    #[test]
+    fn attributes_unsaved_header_errors_and_discards_diagnostics_after_a_reparse() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = write(dir.path(), "Value.h", "#define VALUE 1\n");
+        let source = "#include \"Value.h\"\nint f(void) { return VALUE; }\n";
+        let file = write(dir.path(), "Source.m", source);
+        let index = ClangIndex::new().unwrap();
+        let live_header = "/* 中文😀 */ static const int value = unknown;\n#define VALUE value\n";
+        index
+            .update_file(&file, &[], &[(&header, live_header)])
+            .unwrap();
+        let diagnostics = index.diagnostics_for(&file).unwrap();
+        let error = diagnostics
+            .iter()
+            .find(|d| d.message.contains("unknown"))
+            .unwrap();
+        assert_eq!(error.severity, Some(DiagnosticSeverity::ERROR));
+        let related = &error.related_information.as_ref().unwrap()[0];
+        assert_eq!(related.location.uri, file_uri(&header).unwrap());
+        assert_eq!(
+            related.location.range.start,
+            span(live_header, 0, "unknown").start
+        );
+        assert_eq!(index.dependents(&header), [file.clone()]);
+
+        index.update_file(&file, &[], &[]).unwrap();
+        assert!(index.diagnostics_for(&file).unwrap().is_empty());
+        let changed = source.replace("VALUE", "TARGET_VALUE");
+        index
+            .update_file(&file, &["-DTARGET_VALUE=7".into()], &[(&file, &changed)])
+            .unwrap();
+        assert!(index.diagnostics_for(&file).unwrap().is_empty());
+        index.dispose_file(&file);
+        assert!(index.dependents(&header).is_empty());
+    }
+
+    #[test]
+    fn analyzer_plist_keeps_findings_for_the_saved_file_and_maps_byte_columns() {
+        let path = Path::new("/project/Source.m");
+        let text = "int n;\r\n/* 中文😀 */  value = 2;\n";
+        let byte_col = text.lines().nth(1).unwrap().find("value").unwrap() + 1;
+        let finding = |file, line| {
+            format!(
+                "<dict><key>description</key><string>Dead store</string><key>location</key><dict>
+             <key>file</key><integer>{file}</integer><key>line</key><integer>{line}</integer>
+             <key>col</key><integer>{byte_col}</integer></dict></dict>"
+            )
+        };
+        let report = format!("<plist version=\"1.0\"><dict>
+            <key>files</key><array><string>/project/Source.m</string><string>/project/Header.h</string></array>
+            <key>diagnostics</key><array>{}{}{}{}<dict/></array></dict></plist>",
+            finding(0, 2), finding(1, 2), finding(99, 2), finding(0, 99));
+        let diagnostics = parse_analyzer_report(path, text, report.as_bytes()).unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        let finding = &diagnostics[0];
+        let pos = span(text, 1, "value").start;
+        assert_eq!(finding.range, Range::new(pos, pos));
+        assert_eq!(finding.source.as_deref(), Some("clang-analyzer"));
+        assert_eq!(finding.severity, Some(DiagnosticSeverity::WARNING));
+        assert_eq!(finding.message, "Dead store");
+        assert!(parse_analyzer_report(path, text, b"<plist><dict/></plist>").is_err());
+    }
 }

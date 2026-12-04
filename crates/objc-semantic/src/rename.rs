@@ -397,3 +397,98 @@ impl ClangIndex {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{span, write};
+
+    #[test]
+    fn renames_only_the_changed_selector_piece_and_rejects_invalid_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = concat!(
+            "__attribute__((objc_root_class)) @interface Meter\n",
+            "- (void)move:(int)x to:(int)y;\n@end\n",
+            "void send(Meter *m) { /* 中文😀 */ [m move:1 to:2]; }\n",
+        );
+        let file = write(dir.path(), "Meter.m", source);
+        let index = ClangIndex::new().unwrap();
+        index.parse_file(&file, &[]).unwrap();
+        let selection = span(source, 3, "to");
+        assert_eq!(
+            index.prepare_rename_at(&file, selection.start).unwrap(),
+            Some(PrepareRenameResponse::RangeWithPlaceholder {
+                range: selection,
+                placeholder: "move:to:".into(),
+            })
+        );
+        for name in ["move:to", "move:", "move:1bad:", "move:two words:"] {
+            assert!(
+                index.rename_at(&file, selection.start, name).is_err(),
+                "{name}"
+            );
+        }
+        assert!(index
+            .rename_at(&file, selection.start, "move:to:")
+            .unwrap()
+            .is_none());
+        let edits = index
+            .rename_at(&file, selection.start, "move:目标:")
+            .unwrap()
+            .unwrap()
+            .changes
+            .unwrap();
+        assert_eq!(
+            edits[&file_uri(&file).unwrap()],
+            [
+                TextEdit::new(span(source, 1, "to"), "目标".into()),
+                TextEdit::new(selection, "目标".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn readonly_property_rename_preserves_custom_accessors_in_closed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_text = concat!(
+            "__attribute__((objc_root_class)) @interface Meter { int _value; }\n",
+            "@property (readonly, getter=readValue) int value;\n",
+            "- (void)setValue:(int)n;\n@end\n",
+        );
+        let source = "#import \"Meter.h\"\nint f(Meter *m) { [m setValue:1]; return [m readValue] + m.value; }\n";
+        let header = write(dir.path(), "Meter.h", header_text);
+        let consumer = write(dir.path(), "Consumer.m", source);
+        let unrelated = write(dir.path(), "Other.m", "int other;\n");
+        let index = ClangIndex::new().unwrap();
+        index
+            .parse_file(&header, &["-x".into(), "objective-c-header".into()])
+            .unwrap();
+        let position = span(header_text, 1, "value").start;
+        let edits = index
+            .rename_in_project(
+                &header,
+                position,
+                "width",
+                [consumer.clone(), unrelated].into_iter(),
+                |candidate| {
+                    assert_eq!(candidate, consumer);
+                    Vec::new()
+                },
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .changes
+            .unwrap();
+        assert_eq!(edits.len(), 2);
+        for (file, range) in [
+            (&header, span(header_text, 1, "value")),
+            (&consumer, span(source, 1, "value")),
+        ] {
+            assert_eq!(
+                edits[&file_uri(file).unwrap()],
+                [TextEdit::new(range, "width".into())]
+            );
+        }
+    }
+}
