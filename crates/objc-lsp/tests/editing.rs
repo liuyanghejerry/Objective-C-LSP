@@ -570,3 +570,60 @@ fn property_rename_leaves_an_unrelated_ivar_with_the_conventional_name() {
             .replace("self.value", "self.width")
     );
 }
+
+#[test]
+fn call_hierarchy_items_round_trip_across_open_implementations() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let header = write(
+        &root.join("Meters.h"),
+        concat!(
+            "__attribute__((objc_root_class)) @interface Meter\n- (int)read;\n@end\n",
+            "__attribute__((objc_root_class)) @interface Other\n- (int)read;\n@end\n",
+        ),
+    );
+    let first = "#import \"Meters.h\"\nint first(Meter *m) { /* 中文😀 */ return [m read]; }\n";
+    let second = concat!(
+        "#import \"Meters.h\"\n",
+        "int second(Other *o) { return [o read]; }\n",
+        "int third(Meter *m) { return [m read]; }\n"
+    );
+    let a = write(&root.join("First.m"), first);
+    let b = write(&root.join("Second.m"), second);
+    let mut client = Client::start(&root, json!({}));
+    client.open(&a, first);
+    client.open(&b, second);
+    let prepared = client.request(
+        "textDocument/prepareCallHierarchy",
+        at(&a, first, 1, "read"),
+    );
+    let item = &prepared[0];
+    assert_eq!(item["uri"], json!(file_uri(&header)));
+    let incoming = |client: &mut Client, item: &Value| {
+        let response = client.request("callHierarchy/incomingCalls", json!({"item":item}));
+        let mut calls = response.as_array().unwrap().clone();
+        calls.sort_by_key(|call| call["from"]["name"].as_str().unwrap().to_owned());
+        calls
+    };
+    let callers = incoming(&mut client, item);
+    let mut by_location = item.clone();
+    by_location.as_object_mut().unwrap().remove("data");
+    assert_eq!(incoming(&mut client, &by_location), callers);
+    assert_eq!(callers.len(), 2);
+    for (call, name, file, text, line) in [
+        (&callers[0], "first", &a, first, 1),
+        (&callers[1], "third", &b, second, 2),
+    ] {
+        assert_eq!(call["from"]["name"], name);
+        assert_eq!(call["from"]["uri"], json!(file_uri(file)));
+        assert_eq!(
+            call["fromRanges"][0]["start"],
+            at(file, text, line, "[m read]")["position"]
+        );
+    }
+    let outgoing = client.request(
+        "callHierarchy/outgoingCalls",
+        json!({"item":callers[0]["from"]}),
+    );
+    assert_eq!(&outgoing[0]["to"], item);
+}
